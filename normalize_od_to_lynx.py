@@ -318,9 +318,10 @@ def create_lynx_csvs(
     target_volume: float | None = 300.0,
     min_dispense_volume: float = 10.0,
     max_dispense_volume: float = 1250.0,
+    final_plate_volume: float = 1000.0,
 ) -> dict:
     """
-    End-to-end processing of an OD CSV file into a Lynx Sample CSV file.
+    End-to-end processing of an OD CSV file into Lynx Sample and Saline CSV files.
     """
     parsed = parse_od_csv(input_csv)
     num_wells = parsed["num_wells"]
@@ -334,6 +335,7 @@ def create_lynx_csvs(
         min_dispense_volume=min_dispense_volume,
         max_dispense_volume=max_dispense_volume,
     )
+    saline_vols = [max(0.0, final_plate_volume - s_vol) for s_vol in sample_vols]
 
     if output_dir is None:
         output_dir = resolve_default_output_dir()
@@ -343,19 +345,29 @@ def create_lynx_csvs(
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_filename_sample = f"Sample_{main_plate_id}_{timestamp}.csv"
+    output_filename_saline = f"Saline_{main_plate_id}_{timestamp}.csv"
     output_filepath_sample = output_dir / output_filename_sample
+    output_filepath_saline = output_dir / output_filename_saline
 
     lynx_data_sample = build_lynx_grid(sample_vols, num_wells)
+    lynx_data_saline = build_lynx_grid(saline_vols, num_wells)
 
     with open(output_filepath_sample, mode="w", newline="") as file:
         writer = csv.writer(file)
         writer.writerows(lynx_data_sample)
 
+    with open(output_filepath_saline, mode="w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerows(lynx_data_saline)
+
     return {
         "parsed": parsed,
         "target_volume": used_target_volume,
+        "final_plate_volume": final_plate_volume,
         "sample_volumes": sample_vols,
+        "saline_volumes": saline_vols,
         "sample_csv": output_filepath_sample,
+        "saline_csv": output_filepath_saline,
     }
 
 
@@ -404,6 +416,12 @@ def main():
         default=1250.0,
         help="Maximum dispense volume in µL (default: 1250.0).",
     )
+    parser.add_argument(
+        "--final-volume",
+        type=float,
+        default=1000.0,
+        help="Total final volume per well (sample + saline) in µL (default: 1000.0).",
+    )
 
     args = parser.parse_args()
     requested_volume = None if args.auto_volume else args.target_volume
@@ -415,6 +433,7 @@ def main():
         target_volume=requested_volume,
         min_dispense_volume=args.min_volume,
         max_dispense_volume=args.max_volume,
+        final_plate_volume=args.final_volume,
     )
 
     parsed = result["parsed"]
@@ -427,15 +446,16 @@ def main():
     elif "Measurement Date" in parsed["metadata"]:
         print(f"Measurement Date    : {parsed['metadata']['Measurement Date']}")
     print(f"Target OD           : {args.target_od}")
-    print(f"Resuspension Volume : {resuspension_vol:.2f} µL ({vol_mode}) | Min: {args.min_volume:.2f} µL, Max: {args.max_volume:.2f} µL")
-    print("-" * 52)
-    print(f"{'Well':<6} {'Last OD':>10} {'Sample (µL)':>15} {'Final OD':>12}")
-    print("-" * 52)
+    print(f"Resuspension Volume : {resuspension_vol:.2f} µL ({vol_mode}) | Final Plate Volume: {args.final_volume:.2f} µL | Min: {args.min_volume:.2f} µL, Max: {args.max_volume:.2f} µL")
+    print("-" * 68)
+    print(f"{'Well':<6} {'Last OD':>10} {'Sample (µL)':>15} {'Saline (µL)':>15} {'Final OD':>12}")
+    print("-" * 68)
     clamped_wells = []
-    for well, od, s_vol in zip(
+    for well, od, s_vol, sal_vol in zip(
         parsed["well_labels"],
         parsed["wells_growth"],
         result["sample_volumes"],
+        result["saline_volumes"],
     ):
         od_val = float(od)
         raw_vol = (resuspension_vol / od_val) * args.target_od if od_val > 0 else args.max_volume
@@ -444,11 +464,12 @@ def main():
         elif raw_vol > args.max_volume:
             clamped_wells.append(f"{well} (max {args.max_volume:.0f} µL)")
         final_od = (od_val * s_vol / resuspension_vol) if resuspension_vol > 0 else 0.0
-        print(f"{well:<6} {od_val:>10.3f} {s_vol:>15.2f} {final_od:>12.3f}")
-    print("-" * 52)
+        print(f"{well:<6} {od_val:>10.3f} {s_vol:>15.2f} {sal_vol:>15.2f} {final_od:>12.3f}")
+    print("-" * 68)
     if clamped_wells:
         print(f"Warning: clamped to dispense limits on: {', '.join(clamped_wells)}")
     print(f"Lynx Sample CSV created at: {result['sample_csv']}")
+    print(f"Lynx Saline CSV created at: {result['saline_csv']}")
 
 
 if __name__ == "__main__":
