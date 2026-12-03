@@ -9,7 +9,6 @@ import argparse
 import csv
 import re
 import sys
-from datetime import datetime
 from pathlib import Path
 
 
@@ -326,7 +325,6 @@ def create_lynx_csvs(
     parsed = parse_od_csv(input_csv)
     num_wells = parsed["num_wells"]
     wells_growth = parsed["wells_growth"]
-    main_plate_id = parsed["plate_id"].split("_")[0]
 
     sample_vols, used_target_volume = calculate_lynx_volumes(
         wells_growth=wells_growth,
@@ -343,9 +341,9 @@ def create_lynx_csvs(
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_filename_sample = f"Sample_{main_plate_id}_{timestamp}.csv"
-    output_filename_saline = f"Saline_{main_plate_id}_{timestamp}.csv"
+    original_name = Path(input_csv).name
+    output_filename_sample = f"Sample_{original_name}"
+    output_filename_saline = f"Saline_{original_name}"
     output_filepath_sample = output_dir / output_filename_sample
     output_filepath_saline = output_dir / output_filename_saline
 
