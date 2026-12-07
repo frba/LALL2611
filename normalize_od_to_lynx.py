@@ -14,6 +14,8 @@ from pathlib import Path
 
 WELL_HEADER_RE = re.compile(r"^[A-H](?:1[0-2]|[1-9])$")
 DEFAULT_WINDOWS_OUTPUT_DIR = Path(r"W:\INSTRUMENTS\LYNX\LALL2611")
+# Costar 200 uL well path length is 0.55 cm vs. standard 1 cm cuvette (OD_real = OD_raw * 1 / 0.55)
+DEFAULT_PATH_LENGTH_CM = 0.55
 
 
 def get_executable_dir() -> Path:
@@ -213,19 +215,22 @@ def compute_auto_target_volume(
     wells_growth: list[str | float],
     target_od: float,
     max_dispense_volume: float = 300.0,
+    path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> float:
     """
     Automatically compute target_volume so that every well on the plate can achieve
     the same normalized cell count without exceeding max_dispense_volume.
 
+    Applies path-length correction (1 / path_length_cm) before computing min OD.
     If target_od <= min_positive_od, target_volume = max_dispense_volume (so final OD = target_od).
     If target_od > min_positive_od, target_volume is scaled to max_dispense_volume * (min_positive_od / target_od)
     so the lowest-OD well receives max_dispense_volume and all other wells match its cell count.
     """
+    od_factor = 1.0 / path_length_cm if path_length_cm > 0 else 1.0
     positive_ods = []
     for od in wells_growth:
         try:
-            val = float(od)
+            val = float(od) * od_factor
             if val > 0:
                 positive_ods.append(val)
         except ValueError:
@@ -244,6 +249,7 @@ def calculate_lynx_volumes(
     target_volume: float | None = 300.0,
     min_dispense_volume: float = 10.0,
     max_dispense_volume: float = 1250.0,
+    path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> tuple[list[float], float]:
     """
     Calculate sample dispense volumes for each well to normalize to target_od,
@@ -251,7 +257,8 @@ def calculate_lynx_volumes(
     If target_volume is None, it is calculated automatically from the plate's minimum OD.
 
     Formula:
-        sample_volume = (target_volume / od_value) * target_od
+        od_real       = od_raw * (1 / path_length_cm)
+        sample_volume = (target_volume / od_real) * target_od
         sample_volume = clamp(sample_volume, min_dispense_volume, max_dispense_volume)
     """
     if target_volume is None:
@@ -259,13 +266,15 @@ def calculate_lynx_volumes(
             wells_growth=wells_growth,
             target_od=target_od,
             max_dispense_volume=max_dispense_volume,
+            path_length_cm=path_length_cm,
         )
 
+    od_factor = 1.0 / path_length_cm if path_length_cm > 0 else 1.0
     dispense_volumes_sample = []
 
     for od in wells_growth:
         try:
-            od_value = float(od)
+            od_value = float(od) * od_factor
             if od_value <= 0:
                 sample_volume = max_dispense_volume
             else:
@@ -318,6 +327,7 @@ def create_lynx_csvs(
     min_dispense_volume: float = 10.0,
     max_dispense_volume: float = 1250.0,
     final_plate_volume: float = 1000.0,
+    path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> dict:
     """
     End-to-end processing of an OD CSV file into Lynx Sample and Saline CSV files.
@@ -332,6 +342,7 @@ def create_lynx_csvs(
         target_volume=target_volume,
         min_dispense_volume=min_dispense_volume,
         max_dispense_volume=max_dispense_volume,
+        path_length_cm=path_length_cm,
     )
     saline_vols = [max(0.0, final_plate_volume - s_vol) for s_vol in sample_vols]
 
@@ -395,7 +406,7 @@ def main():
         dest="target_volume",
         type=float,
         default=200.0,
-        help="Resuspension volume in µL after spinning down (default: 300.0).",
+        help="Resuspension volume in µL after spinning down (default: 200.0).",
     )
     parser.add_argument(
         "--auto-volume",
@@ -420,6 +431,12 @@ def main():
         default=1000.0,
         help="Total final volume per well (sample + saline) in µL (default: 1000.0).",
     )
+    parser.add_argument(
+        "--path-length",
+        type=float,
+        default=DEFAULT_PATH_LENGTH_CM,
+        help="Optical path length in cm for well-to-1cm-cuvette OD correction (default: 0.55 for Costar 200 µL).",
+    )
 
     args = parser.parse_args()
     requested_volume = None if args.auto_volume else args.target_volume
@@ -432,10 +449,12 @@ def main():
         min_dispense_volume=args.min_volume,
         max_dispense_volume=args.max_volume,
         final_plate_volume=args.final_volume,
+        path_length_cm=args.path_length,
     )
 
     parsed = result["parsed"]
     resuspension_vol = result["target_volume"]
+    od_factor = 1.0 / args.path_length if args.path_length > 0 else 1.0
     vol_mode = "auto" if args.auto_volume else "manual"
     print(f"Input File          : {args.input_csv}")
     print(f"Plate ID / Type     : {parsed['plate_id']} ({parsed['num_wells']}-well plate, {parsed['num_rows']}x{parsed['num_columns']})")
@@ -443,10 +462,10 @@ def main():
         print(f"Last Time (min)     : {parsed['last_time_min']} min")
     elif "Measurement Date" in parsed["metadata"]:
         print(f"Measurement Date    : {parsed['metadata']['Measurement Date']}")
-    print(f"Target OD           : {args.target_od}")
+    print(f"Target OD           : {args.target_od} | Path Length: {args.path_length} cm (OD factor: {od_factor:.4f}x)")
     print(f"Resuspension Volume : {resuspension_vol:.2f} µL ({vol_mode}) | Final Plate Volume: {args.final_volume:.2f} µL | Min: {args.min_volume:.2f} µL, Max: {args.max_volume:.2f} µL")
     print("-" * 68)
-    print(f"{'Well':<6} {'Last OD':>10} {'Sample (µL)':>15} {'Saline (µL)':>15} {'Final OD':>12}")
+    print(f"{'Well':<6} {'OD (1cm)':>10} {'Sample (µL)':>15} {'Saline (µL)':>15} {'Final OD':>12}")
     print("-" * 68)
     clamped_wells = []
     for well, od, s_vol, sal_vol in zip(
@@ -455,7 +474,7 @@ def main():
         result["sample_volumes"],
         result["saline_volumes"],
     ):
-        od_val = float(od)
+        od_val = float(od) * od_factor
         raw_vol = (resuspension_vol / od_val) * args.target_od if od_val > 0 else args.max_volume
         if raw_vol < args.min_volume:
             clamped_wells.append(f"{well} (min {args.min_volume:.0f} µL)")
