@@ -175,8 +175,6 @@ def parse_ensight_od_csv(filepath: str | Path) -> dict:
         num_rows += 1
         for col_idx, col_num in col_headers:
             val = row[col_idx].strip() if col_idx < len(row) else ""
-            if val == "":
-                raise ValueError(f"Missing measurement value for well {row_label}{col_num} in {filepath}")
             well_labels.append(f"{row_label}{col_num}")
             wells_growth.append(val)
 
@@ -188,7 +186,7 @@ def parse_ensight_od_csv(filepath: str | Path) -> dict:
     raw_id = barcode or metadata.get("Protocol Name", "").strip() or Path(filepath).stem.split("_")[0]
     plate_id = re.sub(r"[^A-Za-z0-9.-]+", "-", raw_id).strip("-")
 
-    return {
+    parsed = {
         "plate_id": plate_id,
         "mtp_type": f"{num_wells}Wells",
         "num_rows": num_rows,
@@ -198,6 +196,44 @@ def parse_ensight_od_csv(filepath: str | Path) -> dict:
         "last_time_min": None,
         "wells_growth": wells_growth,
         "metadata": metadata,
+    }
+    if num_wells == 96 and is_24_in_96_layout(wells_growth):
+        return convert_96_to_24(parsed)
+    return parsed
+
+
+def is_24_in_96_layout(wells_growth: list[str | float]) -> bool:
+    """Return True if a 96-well plate only has data in the 24-well mapped positions (A1, A3..G11)."""
+    if len(wells_growth) != 96:
+        return False
+    has_24_data = False
+    for r in range(8):
+        for c in range(12):
+            val = str(wells_growth[r * 12 + c]).strip()
+            if r % 2 == 0 and c % 2 == 0:
+                if val != "":
+                    has_24_data = True
+            elif val != "":
+                return False
+    return has_24_data
+
+
+def convert_96_to_24(parsed: dict) -> dict:
+    """
+    Map a 96-well measurement plate (with samples at A1, A3..A11, C1..G11)
+    back to its 24-well source plate (A1..D6).
+    """
+    wells_96 = parsed["wells_growth"]
+    well_labels_24 = [f"{chr(65 + r)}{c + 1}" for r in range(4) for c in range(6)]
+    wells_24 = [wells_96[(r * 2) * 12 + (c * 2)] for r in range(4) for c in range(6)]
+    return {
+        **parsed,
+        "mtp_type": "24Wells (from 96Wells)",
+        "num_rows": 4,
+        "num_columns": 6,
+        "num_wells": 24,
+        "well_labels": well_labels_24,
+        "wells_growth": wells_24,
     }
 
 
@@ -273,30 +309,35 @@ def calculate_lynx_volumes(
     dispense_volumes_sample = []
 
     for od in wells_growth:
+        if str(od).strip() == "":
+            dispense_volumes_sample.append(0.0)
+            continue
         try:
             od_value = float(od) * od_factor
             if od_value <= 0:
-                sample_volume = max_dispense_volume
+                sample_volume = 0.0
             else:
                 sample_volume = (target_volume / od_value) * target_od
                 sample_volume = max(min(sample_volume, max_dispense_volume), min_dispense_volume)
 
             dispense_volumes_sample.append(sample_volume)
         except ValueError:
-            dispense_volumes_sample.append(max_dispense_volume)
+            dispense_volumes_sample.append(0.0)
 
     return dispense_volumes_sample, target_volume
 
 
 def build_lynx_grid(volumes: list[float], num_wells: int) -> list[list[str]]:
     """
-    Format well volumes into the Lynx CSV grid format (`VI;12;8` for 24/96-well,
-    `VI;24;16` for 384-well).
-    For 24-well plates, values are mapped onto even row/column indices
-    (A1, A3, A5, A7, A9, A11, C1..G11) and 0.00 elsewhere.
+    Format well volumes into the Lynx CSV grid format:
+      - `VI;6;4` for 24-well (A1..D6)
+      - `VI;12;8` for 96-well (A1..H12)
+      - `VI;24;16` for 384-well (A1..P24)
     """
     if num_wells == 384:
         lynx_rows, lynx_cols = 16, 24
+    elif num_wells == 24:
+        lynx_rows, lynx_cols = 4, 6
     else:
         lynx_rows, lynx_cols = 8, 12
     header = [f"VI;{lynx_cols};{lynx_rows}"] + [str(i) for i in range(1, lynx_cols + 1)]
@@ -306,13 +347,7 @@ def build_lynx_grid(volumes: list[float], num_wells: int) -> list[list[str]]:
         row_label = chr(65 + row_index)
         row_data = [row_label]
         for col in range(lynx_cols):
-            if num_wells in (96, 384) or (row_index % 2 == 0 and col % 2 == 0):
-                if num_wells in (96, 384):
-                    vol = volumes[row_index * lynx_cols + col]
-                else:  # 24-well plate (4x6 mapped onto 8x12 grid)
-                    vol = volumes[(row_index // 2) * (lynx_cols // 2) + (col // 2)]
-            else:
-                vol = 0.0
+            vol = volumes[row_index * lynx_cols + col]
             row_data.append(f"{vol:.2f}")
         grid.append(row_data)
 
@@ -344,7 +379,7 @@ def create_lynx_csvs(
         max_dispense_volume=max_dispense_volume,
         path_length_cm=path_length_cm,
     )
-    saline_vols = [max(0.0, final_plate_volume - s_vol) for s_vol in sample_vols]
+    saline_vols = [max(0.0, final_plate_volume - s_vol) if s_vol > 0 else 0.0 for s_vol in sample_vols]
 
     if output_dir is None:
         output_dir = resolve_default_output_dir()
@@ -474,11 +509,14 @@ def main():
         result["sample_volumes"],
         result["saline_volumes"],
     ):
+        if str(od).strip() == "":
+            print(f"{well:<6} {'-':>10} {s_vol:>15.2f} {sal_vol:>15.2f} {0.0:>12.3f}")
+            continue
         od_val = float(od) * od_factor
-        raw_vol = (resuspension_vol / od_val) * args.target_od if od_val > 0 else args.max_volume
-        if raw_vol < args.min_volume:
+        raw_vol = (resuspension_vol / od_val) * args.target_od if od_val > 0 else 0.0
+        if od_val > 0 and raw_vol < args.min_volume:
             clamped_wells.append(f"{well} (min {args.min_volume:.0f} µL)")
-        elif raw_vol > args.max_volume:
+        elif od_val > 0 and raw_vol > args.max_volume:
             clamped_wells.append(f"{well} (max {args.max_volume:.0f} µL)")
         final_od = (od_val * s_vol / resuspension_vol) if resuspension_vol > 0 else 0.0
         print(f"{well:<6} {od_val:>10.3f} {s_vol:>15.2f} {sal_vol:>15.2f} {final_od:>12.3f}")
