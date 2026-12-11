@@ -31,7 +31,10 @@ $$V_{\text{sample}} = \frac{\text{Resuspension Volume} \times \text{OD}_{\text{t
 
 The script auto-detects the input file format:
 - **EnSight CSV** (24-, 96-, or 384-well): expects column headers (`1`–`24`) on line 10 starting at column 2, and row headers (`A`–`P`) with values starting on line 11, column 2.
-  - **24-well duplicates on a 96-well plate:** Rows `B, D, F, H` and column 6 (`A6` blank at `A11/A12`, plus `B6–D6` at `C11/12, E11/12, G11/12`) are always ignored so EnSight empty-well noise and blank readings do not affect normalization (`0.00 µL` dispensed). For the 20 sample wells (`A1–D5`), adjacent column pairs (`A1&A2` → `A1`, `A3&A4` → `A2`, …, `G9&G10` → `D5`) are averaged. If either measurement differs from the average by more than **10%** (`--replicate-tolerance 0.10`), the script opens a `matplotlib` 24-well plate layout window highlighting the flagged wells in red (and prints the summary to the console) and aborts without writing CSVs (use `--ignore-replicate-errors` to override, or `--no-plot` to suppress the popup).
+  - **24-well dual-dilution on a 96-well plate (4 reads/sample):** Column 6 (`A6` blank at `A11/A12`, plus `B6–D6`) is ignored (`0.00 µL` dispensed). Each of the 20 sample wells (`A1–D5`) uses its 2×2 block on the 96-well plate:
+    - **Even rows (`A, C, E, G`)**: `1/5` dilution duplicate pair (e.g., `A1 & A2` for 24-well `A1`).
+    - **Odd rows (`B, D, F, H`)**: `1/10` dilution duplicate pair (e.g., `B1 & B2` for 24-well `A1`).
+    - **EnSight precision selection:** Prefers raw readings in **`[0.2, 1.0]`** (falling back to **`[0.1, 1.0]`**), multiplies by the dilution factor (`5` or `10`), and averages both dilutions if both fall in the reliable range and agree within **10%**. If **neither** dilution falls in `[0.1, 1.0]` (highlighted in **orange**), or if replicates / valid `1/5` vs `1/10` undiluted estimates differ by `> 10%` (highlighted in **red**, `--replicate-tolerance 0.10`), the script opens a `matplotlib` 24-well plate layout popup and aborts without writing CSVs (use `--ignore-replicate-errors` to override, or `--no-plot` to suppress the popup).
 - **Growth Profiler CSV** (24- or 96-well): extracts the last valid `Time (min)` row.
 
 ---

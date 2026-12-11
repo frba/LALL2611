@@ -19,6 +19,13 @@ WELL_HEADER_RE = re.compile(r"^[A-H](?:1[0-2]|[1-9])$")
 DEFAULT_WINDOWS_OUTPUT_DIR = Path(r"W:\INSTRUMENTS\LYNX\LALL2611")
 # Costar 200 uL well path length is 0.55 cm vs. standard 1 cm cuvette (OD_real = OD_raw * 1 / 0.55)
 DEFAULT_PATH_LENGTH_CM = 0.55
+# Dual-dilution 96-well measurement plate: even rows (A,C,E,G) = 1/5, odd rows (B,D,F,H) = 1/10
+DEFAULT_DILUTION_TOP = 5.0
+DEFAULT_DILUTION_BOTTOM = 10.0
+# EnSight reliable raw OD range: preferred [0.2, 1.0], acceptable [0.1, 1.0]
+ENSIGHT_MIN_PREFERRED_OD = 0.2
+ENSIGHT_MIN_ACCEPTABLE_OD = 0.1
+ENSIGHT_MAX_RELIABLE_OD = 1.0
 
 
 def get_executable_dir() -> Path:
@@ -131,7 +138,12 @@ def parse_gp_od_csv(filepath: str | Path) -> dict:
     }
 
 
-def parse_ensight_od_csv(filepath: str | Path, replicate_tolerance: float = 0.10) -> dict:
+def parse_ensight_od_csv(
+    filepath: str | Path,
+    replicate_tolerance: float = 0.10,
+    dilution_top: float = DEFAULT_DILUTION_TOP,
+    dilution_bottom: float = DEFAULT_DILUTION_BOTTOM,
+) -> dict:
     """
     Parse an EnSight CSV export (24-well, 96-well, or 384-well).
 
@@ -201,36 +213,141 @@ def parse_ensight_od_csv(filepath: str | Path, replicate_tolerance: float = 0.10
         "metadata": metadata,
     }
     if num_wells == 96:
-        return convert_96_to_24(parsed, replicate_tolerance=replicate_tolerance)
+        return convert_96_to_24(
+            parsed,
+            replicate_tolerance=replicate_tolerance,
+            dilution_top=dilution_top,
+            dilution_bottom=dilution_bottom,
+        )
     return parsed
 
 
-def convert_96_to_24(parsed: dict, replicate_tolerance: float = 0.10) -> dict:
+def _evaluate_replicate_pair(
+    v1_str: str,
+    v2_str: str,
+    well_96_1: str,
+    well_96_2: str,
+    dilution: float,
+    replicate_tolerance: float,
+) -> dict:
+    """Evaluate a duplicate pair of raw EnSight OD readings at a given dilution factor."""
+    label = f"1/{int(dilution)}" if dilution == int(dilution) else f"1/{dilution:g}"
+    if v1_str == "" and v2_str == "":
+        return {"empty": True, "label": label, "dilution": dilution}
+
+    if v1_str == "" or v2_str == "":
+        present = float(v1_str or v2_str)
+        return {
+            "empty": False,
+            "missing": True,
+            "label": label,
+            "dilution": dilution,
+            "well_96_1": well_96_1,
+            "well_96_2": well_96_2,
+            "v1": v1_str or "EMPTY",
+            "v2": v2_str or "EMPTY",
+            "avg": None,
+            "undiluted": present * dilution,
+            "pct_diff": None,
+            "pair_ok": False,
+            "in_preferred": False,
+            "in_acceptable": False,
+        }
+
+    f1 = float(v1_str)
+    f2 = float(v2_str)
+    avg = (f1 + f2) / 2.0
+    max_dev = max(abs(f1 - avg), abs(f2 - avg))
+    pct_diff = (max_dev / abs(avg)) if avg != 0 else (1.0 if max_dev > 0 else 0.0)
+    pair_ok = pct_diff <= replicate_tolerance
+    in_preferred = (
+        ENSIGHT_MIN_PREFERRED_OD <= f1 <= ENSIGHT_MAX_RELIABLE_OD
+        and ENSIGHT_MIN_PREFERRED_OD <= f2 <= ENSIGHT_MAX_RELIABLE_OD
+    )
+    in_acceptable = (
+        ENSIGHT_MIN_ACCEPTABLE_OD <= f1 <= ENSIGHT_MAX_RELIABLE_OD
+        and ENSIGHT_MIN_ACCEPTABLE_OD <= f2 <= ENSIGHT_MAX_RELIABLE_OD
+    )
+    return {
+        "empty": False,
+        "missing": False,
+        "label": label,
+        "dilution": dilution,
+        "well_96_1": well_96_1,
+        "well_96_2": well_96_2,
+        "v1": f1,
+        "v2": f2,
+        "avg": avg,
+        "undiluted": avg * dilution,
+        "pct_diff": pct_diff,
+        "pair_ok": pair_ok,
+        "in_preferred": in_preferred,
+        "in_acceptable": in_acceptable,
+    }
+
+
+def convert_96_to_24(
+    parsed: dict,
+    replicate_tolerance: float = 0.10,
+    dilution_top: float = DEFAULT_DILUTION_TOP,
+    dilution_bottom: float = DEFAULT_DILUTION_BOTTOM,
+) -> dict:
     """
     Map a 96-well EnSight measurement plate back to its 24-well source plate (A1..D6).
 
-    - Ignores odd rows (B, D, F, H) completely, as EnSight may report low background
-      noise even in empty wells.
-    - Ignores column 6 (A6 blank at 96-well A11/A12, and B6-D6 at C11/12, E11/12, G11/12),
-      always setting them to empty (0.00 uL dispense) and excluding them from error checks.
-    - For the 20 sample wells (A1-D5 -> 96-well rows A, C, E, G and columns 1-10),
-      averages adjacent duplicate pairs (e.g., A1 & A2 -> A1, A3 & A4 -> A2) and flags
-      any well where either measurement deviates from the average by more than
-      `replicate_tolerance` (default 10%).
+    - Column 6 (A6 blank at 96-well A11/A12, plus B6-D6) is always ignored (0.00 uL dispense).
+    - Each of the 20 sample wells (A1-D5) maps to a 2x2 block on the 96-well plate:
+        * Top pair (rows A, C, E, G): diluted 1/5 (`dilution_top`)
+        * Bottom pair (rows B, D, F, H): diluted 1/10 (`dilution_bottom`)
+    - Selects the most reliable dilution using EnSight precision limits:
+        1. Preferred raw OD range [0.2, 1.0] (if both dilutions are in range and valid,
+           checks cross-dilution agreement within `replicate_tolerance` and averages both).
+        2. Acceptable raw OD range [0.1, 1.0].
+        3. Fallback outside [0.1, 1.0]: uses 1/10 if >1.0 or 1/5 if <0.1, with a warning.
+    - Returns undiluted ODs (before the 1 / path_length_cm cuvette correction).
     """
     wells_96 = parsed["wells_growth"]
-    has_duplicates = any(
-        str(wells_96[(r * 2) * 12 + (c * 2 + 1)]).strip() != ""
+    has_bottom_row = any(
+        str(wells_96[(r * 2 + 1) * 12 + c]).strip() != ""
         for r in range(4)
-        for c in range(5)
+        for c in range(10)
     )
 
     well_labels_24 = []
     wells_24 = []
+    selected_sources = []
     duplicate_errors = []
+    out_of_range_warnings = []
+
+    def _flag_pair_error(well_24: str, pair: dict) -> None:
+        if pair["missing"]:
+            duplicate_errors.append({
+                "well_24": well_24,
+                "well_96_1": pair["well_96_1"],
+                "well_96_2": pair["well_96_2"],
+                "v1": pair["v1"],
+                "v2": pair["v2"],
+                "avg": None,
+                "pct_diff": None,
+                "source": pair["label"],
+                "reason": f"[{pair['label']}] Missing one replicate measurement",
+            })
+        else:
+            duplicate_errors.append({
+                "well_24": well_24,
+                "well_96_1": pair["well_96_1"],
+                "well_96_2": pair["well_96_2"],
+                "v1": pair["v1"],
+                "v2": pair["v2"],
+                "avg": pair["avg"],
+                "pct_diff": pair["pct_diff"],
+                "source": pair["label"],
+                "reason": f"[{pair['label']}] Deviation ±{pair['pct_diff'] * 100:.1f}% exceeds {replicate_tolerance * 100:.1f}% limit",
+            })
 
     for r in range(4):
-        row_96_label = chr(65 + r * 2)
+        row_top_label = chr(65 + r * 2)
+        row_bot_label = chr(65 + r * 2 + 1)
         row_24_label = chr(65 + r)
         for c in range(6):
             well_24 = f"{row_24_label}{c + 1}"
@@ -239,81 +356,159 @@ def convert_96_to_24(parsed: dict, replicate_tolerance: float = 0.10) -> dict:
             # Column 6: A6 is blank (96-well A11/A12), B6-D6 are empty/noise — always ignore
             if c == 5:
                 wells_24.append("")
+                selected_sources.append("BLANK" if well_24 == "A6" else "-")
                 continue
 
-            well_96_1 = f"{row_96_label}{c * 2 + 1}"
-            well_96_2 = f"{row_96_label}{c * 2 + 2}"
-            v1_str = str(wells_96[(r * 2) * 12 + (c * 2)]).strip()
-            v2_str = str(wells_96[(r * 2) * 12 + (c * 2 + 1)]).strip()
+            col1, col2 = c * 2, c * 2 + 1
+            p_top = _evaluate_replicate_pair(
+                str(wells_96[(r * 2) * 12 + col1]).strip(),
+                str(wells_96[(r * 2) * 12 + col2]).strip(),
+                f"{row_top_label}{col1 + 1}",
+                f"{row_top_label}{col2 + 1}",
+                dilution_top if has_bottom_row else 1.0,
+                replicate_tolerance,
+            )
+            p_bot = _evaluate_replicate_pair(
+                str(wells_96[(r * 2 + 1) * 12 + col1]).strip(),
+                str(wells_96[(r * 2 + 1) * 12 + col2]).strip(),
+                f"{row_bot_label}{col1 + 1}",
+                f"{row_bot_label}{col2 + 1}",
+                dilution_bottom,
+                replicate_tolerance,
+            ) if has_bottom_row else {"empty": True}
 
-            if v1_str == "" and v2_str == "":
+            if p_top["empty"] and p_bot["empty"]:
                 wells_24.append("")
+                selected_sources.append("-")
                 continue
 
-            if not has_duplicates:
-                wells_24.append(v1_str)
+            # Single-row mode (only even rows populated)
+            if p_bot["empty"]:
+                wells_24.append(str(p_top["undiluted"]))
+                selected_sources.append(p_top["label"] if has_bottom_row else "1/1")
+                if not p_top["pair_ok"]:
+                    _flag_pair_error(well_24, p_top)
                 continue
 
-            if v1_str == "" or v2_str == "":
-                present = v1_str or v2_str
-                wells_24.append(present)
+            if p_top["empty"]:
+                wells_24.append(str(p_bot["undiluted"]))
+                selected_sources.append(p_bot["label"])
+                if not p_bot["pair_ok"]:
+                    _flag_pair_error(well_24, p_bot)
+                continue
+
+            # Dual-dilution selection: Tier 1 [0.2, 1.0], Tier 2 [0.1, 1.0], Tier 3 fallback
+            chosen_tier = None
+            for tier_key in ("in_preferred", "in_acceptable"):
+                top_in = p_top[tier_key]
+                bot_in = p_bot[tier_key]
+                if top_in and bot_in:
+                    chosen_tier = ("both", p_top, p_bot)
+                    break
+                if top_in:
+                    chosen_tier = ("single", p_top)
+                    break
+                if bot_in:
+                    chosen_tier = ("single", p_bot)
+                    break
+
+            if chosen_tier is None:
+                # Neither 1/5 nor 1/10 has both readings in [0.1, 1.0]: flag as out-of-range error
+                top_ref = p_top["avg"] if p_top["avg"] is not None else p_top["undiluted"] / p_top["dilution"]
+                bot_ref = p_bot["avg"] if p_bot["avg"] is not None else p_bot["undiluted"] / p_bot["dilution"]
+                if top_ref > ENSIGHT_MAX_RELIABLE_OD:
+                    chosen = p_bot
+                    range_note = f"raw > {ENSIGHT_MAX_RELIABLE_OD:g}"
+                else:
+                    chosen = p_top
+                    range_note = f"raw < {ENSIGHT_MIN_ACCEPTABLE_OD:g}"
+                out_of_range_warnings.append(f"{well_24} ({chosen['label']} {range_note})")
+                wells_24.append(str(chosen["undiluted"]))
+                selected_sources.append(f"{chosen['label']}*")
                 duplicate_errors.append({
                     "well_24": well_24,
-                    "well_96_1": well_96_1,
-                    "well_96_2": well_96_2,
-                    "v1": v1_str or "EMPTY",
-                    "v2": v2_str or "EMPTY",
+                    "error_type": "out_of_range",
+                    "well_96_1": f"{p_top['label']}({p_top['well_96_1']}/{p_top['well_96_2']})",
+                    "well_96_2": f"{p_bot['label']}({p_bot['well_96_1']}/{p_bot['well_96_2']})",
+                    "v1": top_ref,
+                    "v2": bot_ref,
                     "avg": None,
                     "pct_diff": None,
-                    "reason": "Missing one replicate measurement",
+                    "source": "out_of_range",
+                    "reason": (
+                        f"No dilution in [{ENSIGHT_MIN_ACCEPTABLE_OD:g}, {ENSIGHT_MAX_RELIABLE_OD:g}] range "
+                        f"({p_top['label']} avg={top_ref:.2f}, {p_bot['label']} avg={bot_ref:.2f})"
+                    ),
                 })
-                continue
-
-            f1 = float(v1_str)
-            f2 = float(v2_str)
-            avg = (f1 + f2) / 2.0
-            wells_24.append(str(avg))
-
-            max_dev = max(abs(f1 - avg), abs(f2 - avg))
-            pct_diff = (max_dev / abs(avg)) if avg != 0 else (1.0 if max_dev > 0 else 0.0)
-            if pct_diff > replicate_tolerance:
-                duplicate_errors.append({
-                    "well_24": well_24,
-                    "well_96_1": well_96_1,
-                    "well_96_2": well_96_2,
-                    "v1": f1,
-                    "v2": f2,
-                    "avg": avg,
-                    "pct_diff": pct_diff,
-                    "reason": f"Deviation ±{pct_diff * 100:.1f}% exceeds {replicate_tolerance * 100:.1f}% limit",
-                })
+            elif chosen_tier[0] == "single":
+                chosen = chosen_tier[1]
+                wells_24.append(str(chosen["undiluted"]))
+                selected_sources.append(chosen["label"])
+                if not chosen["pair_ok"]:
+                    _flag_pair_error(well_24, chosen)
+            else:
+                # Both 1/5 and 1/10 are inside the reliable range
+                if p_top["pair_ok"] and p_bot["pair_ok"]:
+                    u_top = p_top["undiluted"]
+                    u_bot = p_bot["undiluted"]
+                    u_avg = (u_top + u_bot) / 2.0
+                    cross_diff = max(abs(u_top - u_avg), abs(u_bot - u_avg)) / abs(u_avg) if u_avg != 0 else 0.0
+                    wells_24.append(str(u_avg))
+                    selected_sources.append(f"{p_top['label']}&{p_bot['label']}")
+                    if cross_diff > replicate_tolerance:
+                        duplicate_errors.append({
+                            "well_24": well_24,
+                            "well_96_1": f"{p_top['label']}({p_top['well_96_1']}/{p_top['well_96_2']})",
+                            "well_96_2": f"{p_bot['label']}({p_bot['well_96_1']}/{p_bot['well_96_2']})",
+                            "v1": u_top,
+                            "v2": u_bot,
+                            "avg": u_avg,
+                            "pct_diff": cross_diff,
+                            "source": f"{p_top['label']} vs {p_bot['label']}",
+                            "reason": (
+                                f"Undiluted {p_top['label']} ({u_top:.2f}) vs {p_bot['label']} ({u_bot:.2f}) "
+                                f"differ by ±{cross_diff * 100:.1f}% (limit: {replicate_tolerance * 100:.1f}%)"
+                            ),
+                        })
+                elif p_top["pair_ok"]:
+                    wells_24.append(str(p_top["undiluted"]))
+                    selected_sources.append(p_top["label"])
+                elif p_bot["pair_ok"]:
+                    wells_24.append(str(p_bot["undiluted"]))
+                    selected_sources.append(p_bot["label"])
+                else:
+                    wells_24.append(str(p_top["undiluted"]))
+                    selected_sources.append(p_top["label"])
+                    _flag_pair_error(well_24, p_top)
 
     return {
         **parsed,
-        "mtp_type": "24Wells (from 96Wells duplicates)" if has_duplicates else "24Wells (from 96Wells)",
+        "mtp_type": "24Wells (from 96Wells 1/5 & 1/10)" if has_bottom_row else "24Wells (from 96Wells)",
         "num_rows": 4,
         "num_columns": 6,
         "num_wells": 24,
         "well_labels": well_labels_24,
         "wells_growth": wells_24,
-        "has_duplicates": has_duplicates,
+        "selected_sources": selected_sources,
+        "has_duplicates": True,
         "duplicate_errors": duplicate_errors,
+        "out_of_range_warnings": out_of_range_warnings,
     }
 
 
 def format_plate_error_visualization(parsed: dict, replicate_tolerance: float = 0.10) -> str:
     """Render an ASCII plate layout visualization highlighting wells with replicate OD errors."""
     errors = parsed.get("duplicate_errors", [])
-    error_wells = {err["well_24"] for err in errors}
+    error_map = {err["well_24"]: err for err in errors}
     wells_growth = parsed["wells_growth"]
     tol_pct = replicate_tolerance * 100.0
 
     lines = [
         "=" * 72,
-        f"ERROR: Duplicate OD measurements differ by >{tol_pct:.1f}% of the average!",
+        f"ERROR: OD validation failed (>{tol_pct:.1f}% diff or outside [0.1, 1.0] range)!",
         "=" * 72,
         "",
-        f"24-Well Plate Layout ([!ERR!] = >{tol_pct:.1f}% diff, [ OK ] = valid, [ -- ] = empty):",
+        f"24-Well Plate Layout ([!ERR!] = >{tol_pct:.1f}% diff, [!OOR!] = out of [0.1, 1.0], [ OK ] = valid, [ -- ] = empty):",
         "         " + "        ".join(str(c) for c in range(1, 7)),
     ]
 
@@ -323,8 +518,9 @@ def format_plate_error_visualization(parsed: dict, replicate_tolerance: float = 
         for c in range(6):
             well = f"{row_label}{c + 1}"
             val = str(wells_growth[r * 6 + c]).strip()
-            if well in error_wells:
-                cells.append("[!ERR!]")
+            if well in error_map:
+                tag = "[!OOR!]" if error_map[well].get("error_type") == "out_of_range" else "[!ERR!]"
+                cells.append(tag)
             elif val == "":
                 cells.append("[ -- ] ")
             else:
@@ -334,7 +530,9 @@ def format_plate_error_visualization(parsed: dict, replicate_tolerance: float = 
     lines.append("")
     lines.append("Flagged Wells:")
     for err in errors:
-        if err["avg"] is None:
+        if err.get("error_type") == "out_of_range":
+            lines.append(f"  - 24-well {err['well_24']} | {err['reason']}")
+        elif err["avg"] is None:
             lines.append(
                 f"  - 24-well {err['well_24']} (96-well {err['well_96_1']}={err['v1']}, "
                 f"{err['well_96_2']}={err['v2']}) | {err['reason']}"
@@ -391,18 +589,27 @@ def show_plate_error_plot(
 
             if well in error_map:
                 err = error_map[well]
-                facecolor = "#E74C3C"
-                edgecolor = "#922B21"
-                text_color = "#FFFFFF"
-                if err["avg"] is None:
-                    detail = f"{err['well_96_1']}: {err['v1']}\n{err['well_96_2']}: {err['v2']}\nMISSING"
-                else:
+                if err.get("error_type") == "out_of_range":
+                    facecolor = "#E67E22"
+                    edgecolor = "#A04000"
+                    text_color = "#FFFFFF"
                     detail = (
-                        f"{err['well_96_1']}: {err['v1']:.2f} | {err['well_96_2']}: {err['v2']:.2f}\n"
-                        f"Avg: {err['avg']:.2f} (±{err['pct_diff'] * 100:.1f}%)"
+                        f"1/5: {err['v1']:.2f} | 1/10: {err['v2']:.2f}\n"
+                        f"OUT OF RANGE [0.1-1.0]"
                     )
+                else:
+                    facecolor = "#E74C3C"
+                    edgecolor = "#922B21"
+                    text_color = "#FFFFFF"
+                    if err["avg"] is None:
+                        detail = f"{err['well_96_1']}: {err['v1']}\n{err['well_96_2']}: {err['v2']}\nMISSING"
+                    else:
+                        detail = (
+                            f"{err['well_96_1']}: {err['v1']:.2f}\n{err['well_96_2']}: {err['v2']:.2f}\n"
+                            f"Avg: {err['avg']:.2f} (±{err['pct_diff'] * 100:.1f}%)"
+                        )
                 label_text = f"{well}\n{detail}"
-                fontsize = 7.5
+                fontsize = 7.0
             elif val_str == "":
                 facecolor = "#EBF5FB" if well == "A6" else "#F2F3F4"
                 edgecolor = "#85C1E9" if well == "A6" else "#BDC3C7"
@@ -451,20 +658,22 @@ def show_plate_error_plot(
 
     flagged_list = ", ".join(err["well_24"] for err in errors)
     ax.set_title(
-        f"Duplicate OD Error (>{tol_pct:.0f}% deviation from average)\n"
+        f"OD Validation Error (>{tol_pct:.0f}% diff or outside [0.1, 1.0] range)\n"
         f"File: {Path(input_csv).name}  |  Flagged 24-well(s): {flagged_list}",
-        fontsize=12,
+        fontsize=11.5,
         fontweight="bold",
         color="#922B21",
         pad=24,
     )
 
     legend_handles = [
-        FancyBboxPatch((0, 0), 1, 1, facecolor="#E74C3C", edgecolor="#922B21", label=f"Error (>{tol_pct:.0f}% diff)"),
+        FancyBboxPatch((0, 0), 1, 1, facecolor="#E74C3C", edgecolor="#922B21", label=f"Replicate/Dilution Error (>{tol_pct:.0f}%)"),
+        FancyBboxPatch((0, 0), 1, 1, facecolor="#E67E22", edgecolor="#A04000", label="Out of Range ([0.1, 1.0])"),
         FancyBboxPatch((0, 0), 1, 1, facecolor="#D5F5E3", edgecolor="#1E8449", label="Valid"),
+        FancyBboxPatch((0, 0), 1, 1, facecolor="#EBF5FB", edgecolor="#85C1E9", label="Blank"),
         FancyBboxPatch((0, 0), 1, 1, facecolor="#F2F3F4", edgecolor="#BDC3C7", label="Empty"),
     ]
-    ax.legend(handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, -0.10), ncol=3, frameon=False, fontsize=10)
+    ax.legend(handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, -0.11), ncol=5, frameon=False, fontsize=9)
 
     if fig.canvas.manager is not None:
         fig.canvas.manager.set_window_title(f"OD Replicate Error - {Path(input_csv).name}")
@@ -848,18 +1057,20 @@ def main():
         print(f"Measurement Date    : {parsed['metadata']['Measurement Date']}")
     print(f"Target OD           : {args.target_od} | Path Length: {args.path_length} cm (OD factor: {od_factor:.4f}x)")
     print(f"Resuspension Volume : {resuspension_vol:.2f} µL ({vol_mode}) | Final Plate Volume: {args.final_volume:.2f} µL | Min: {args.min_volume:.2f} µL, Max: {args.max_volume:.2f} µL")
-    print("-" * 68)
-    print(f"{'Well':<6} {'OD (1cm)':>10} {'Sample (µL)':>15} {'Saline (µL)':>15} {'Final OD':>12}")
-    print("-" * 68)
+    print("-" * 80)
+    print(f"{'Well':<6} {'Source':<10} {'OD (1cm)':>10} {'Sample (µL)':>15} {'Saline (µL)':>15} {'Final OD':>12}")
+    print("-" * 80)
     clamped_wells = []
-    for well, od, s_vol, sal_vol in zip(
+    sources = parsed.get("selected_sources", ["-"] * len(parsed["well_labels"]))
+    for well, src, od, s_vol, sal_vol in zip(
         parsed["well_labels"],
+        sources,
         parsed["wells_growth"],
         result["sample_volumes"],
         result["saline_volumes"],
     ):
         if str(od).strip() == "":
-            print(f"{well:<6} {'-':>10} {s_vol:>15.2f} {sal_vol:>15.2f} {0.0:>12.3f}")
+            print(f"{well:<6} {src:<10} {'-':>10} {s_vol:>15.2f} {sal_vol:>15.2f} {0.0:>12.3f}")
             continue
         od_val = float(od) * od_factor
         raw_vol = (resuspension_vol / od_val) * args.target_od if od_val > 0 else 0.0
@@ -868,8 +1079,10 @@ def main():
         elif od_val > 0 and raw_vol > args.max_volume:
             clamped_wells.append(f"{well} (max {args.max_volume:.0f} µL)")
         final_od = (od_val * s_vol / resuspension_vol) if resuspension_vol > 0 else 0.0
-        print(f"{well:<6} {od_val:>10.3f} {s_vol:>15.2f} {sal_vol:>15.2f} {final_od:>12.3f}")
-    print("-" * 68)
+        print(f"{well:<6} {src:<10} {od_val:>10.3f} {s_vol:>15.2f} {sal_vol:>15.2f} {final_od:>12.3f}")
+    print("-" * 80)
+    if parsed.get("out_of_range_warnings"):
+        print(f"Warning: raw OD outside EnSight [0.1, 1.0] range (*): {', '.join(parsed['out_of_range_warnings'])}")
     if clamped_wells:
         print(f"Warning: clamped to dispense limits on: {', '.join(clamped_wells)}")
     print(f"Lynx Sample CSV created at: {result['sample_csv']}")
