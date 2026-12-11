@@ -11,6 +11,9 @@ import re
 import sys
 from pathlib import Path
 
+import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch
+
 
 WELL_HEADER_RE = re.compile(r"^[A-H](?:1[0-2]|[1-9])$")
 DEFAULT_WINDOWS_OUTPUT_DIR = Path(r"W:\INSTRUMENTS\LYNX\LALL2611")
@@ -128,7 +131,7 @@ def parse_gp_od_csv(filepath: str | Path) -> dict:
     }
 
 
-def parse_ensight_od_csv(filepath: str | Path) -> dict:
+def parse_ensight_od_csv(filepath: str | Path, replicate_tolerance: float = 0.10) -> dict:
     """
     Parse an EnSight CSV export (24-well, 96-well, or 384-well).
 
@@ -197,53 +200,290 @@ def parse_ensight_od_csv(filepath: str | Path) -> dict:
         "wells_growth": wells_growth,
         "metadata": metadata,
     }
-    if num_wells == 96 and is_24_in_96_layout(wells_growth):
-        return convert_96_to_24(parsed)
+    if num_wells == 96:
+        return convert_96_to_24(parsed, replicate_tolerance=replicate_tolerance)
     return parsed
 
 
-def is_24_in_96_layout(wells_growth: list[str | float]) -> bool:
-    """Return True if a 96-well plate only has data in the 24-well mapped positions (A1, A3..G11)."""
-    if len(wells_growth) != 96:
-        return False
-    has_24_data = False
-    for r in range(8):
-        for c in range(12):
-            val = str(wells_growth[r * 12 + c]).strip()
-            if r % 2 == 0 and c % 2 == 0:
-                if val != "":
-                    has_24_data = True
-            elif val != "":
-                return False
-    return has_24_data
-
-
-def convert_96_to_24(parsed: dict) -> dict:
+def convert_96_to_24(parsed: dict, replicate_tolerance: float = 0.10) -> dict:
     """
-    Map a 96-well measurement plate (with samples at A1, A3..A11, C1..G11)
-    back to its 24-well source plate (A1..D6).
+    Map a 96-well EnSight measurement plate back to its 24-well source plate (A1..D6).
+
+    - Ignores odd rows (B, D, F, H) completely, as EnSight may report low background
+      noise even in empty wells.
+    - Ignores column 6 (A6 blank at 96-well A11/A12, and B6-D6 at C11/12, E11/12, G11/12),
+      always setting them to empty (0.00 uL dispense) and excluding them from error checks.
+    - For the 20 sample wells (A1-D5 -> 96-well rows A, C, E, G and columns 1-10),
+      averages adjacent duplicate pairs (e.g., A1 & A2 -> A1, A3 & A4 -> A2) and flags
+      any well where either measurement deviates from the average by more than
+      `replicate_tolerance` (default 10%).
     """
     wells_96 = parsed["wells_growth"]
-    well_labels_24 = [f"{chr(65 + r)}{c + 1}" for r in range(4) for c in range(6)]
-    wells_24 = [wells_96[(r * 2) * 12 + (c * 2)] for r in range(4) for c in range(6)]
+    has_duplicates = any(
+        str(wells_96[(r * 2) * 12 + (c * 2 + 1)]).strip() != ""
+        for r in range(4)
+        for c in range(5)
+    )
+
+    well_labels_24 = []
+    wells_24 = []
+    duplicate_errors = []
+
+    for r in range(4):
+        row_96_label = chr(65 + r * 2)
+        row_24_label = chr(65 + r)
+        for c in range(6):
+            well_24 = f"{row_24_label}{c + 1}"
+            well_labels_24.append(well_24)
+
+            # Column 6: A6 is blank (96-well A11/A12), B6-D6 are empty/noise — always ignore
+            if c == 5:
+                wells_24.append("")
+                continue
+
+            well_96_1 = f"{row_96_label}{c * 2 + 1}"
+            well_96_2 = f"{row_96_label}{c * 2 + 2}"
+            v1_str = str(wells_96[(r * 2) * 12 + (c * 2)]).strip()
+            v2_str = str(wells_96[(r * 2) * 12 + (c * 2 + 1)]).strip()
+
+            if v1_str == "" and v2_str == "":
+                wells_24.append("")
+                continue
+
+            if not has_duplicates:
+                wells_24.append(v1_str)
+                continue
+
+            if v1_str == "" or v2_str == "":
+                present = v1_str or v2_str
+                wells_24.append(present)
+                duplicate_errors.append({
+                    "well_24": well_24,
+                    "well_96_1": well_96_1,
+                    "well_96_2": well_96_2,
+                    "v1": v1_str or "EMPTY",
+                    "v2": v2_str or "EMPTY",
+                    "avg": None,
+                    "pct_diff": None,
+                    "reason": "Missing one replicate measurement",
+                })
+                continue
+
+            f1 = float(v1_str)
+            f2 = float(v2_str)
+            avg = (f1 + f2) / 2.0
+            wells_24.append(str(avg))
+
+            max_dev = max(abs(f1 - avg), abs(f2 - avg))
+            pct_diff = (max_dev / abs(avg)) if avg != 0 else (1.0 if max_dev > 0 else 0.0)
+            if pct_diff > replicate_tolerance:
+                duplicate_errors.append({
+                    "well_24": well_24,
+                    "well_96_1": well_96_1,
+                    "well_96_2": well_96_2,
+                    "v1": f1,
+                    "v2": f2,
+                    "avg": avg,
+                    "pct_diff": pct_diff,
+                    "reason": f"Deviation ±{pct_diff * 100:.1f}% exceeds {replicate_tolerance * 100:.1f}% limit",
+                })
+
     return {
         **parsed,
-        "mtp_type": "24Wells (from 96Wells)",
+        "mtp_type": "24Wells (from 96Wells duplicates)" if has_duplicates else "24Wells (from 96Wells)",
         "num_rows": 4,
         "num_columns": 6,
         "num_wells": 24,
         "well_labels": well_labels_24,
         "wells_growth": wells_24,
+        "has_duplicates": has_duplicates,
+        "duplicate_errors": duplicate_errors,
     }
 
 
-def parse_od_csv(filepath: str | Path) -> dict:
+def format_plate_error_visualization(parsed: dict, replicate_tolerance: float = 0.10) -> str:
+    """Render an ASCII plate layout visualization highlighting wells with replicate OD errors."""
+    errors = parsed.get("duplicate_errors", [])
+    error_wells = {err["well_24"] for err in errors}
+    wells_growth = parsed["wells_growth"]
+    tol_pct = replicate_tolerance * 100.0
+
+    lines = [
+        "=" * 72,
+        f"ERROR: Duplicate OD measurements differ by >{tol_pct:.1f}% of the average!",
+        "=" * 72,
+        "",
+        f"24-Well Plate Layout ([!ERR!] = >{tol_pct:.1f}% diff, [ OK ] = valid, [ -- ] = empty):",
+        "         " + "        ".join(str(c) for c in range(1, 7)),
+    ]
+
+    for r in range(4):
+        row_label = chr(65 + r)
+        cells = []
+        for c in range(6):
+            well = f"{row_label}{c + 1}"
+            val = str(wells_growth[r * 6 + c]).strip()
+            if well in error_wells:
+                cells.append("[!ERR!]")
+            elif val == "":
+                cells.append("[ -- ] ")
+            else:
+                cells.append("[ OK ] ")
+        lines.append(f"  {row_label}   " + "  ".join(cells))
+
+    lines.append("")
+    lines.append("Flagged Wells:")
+    for err in errors:
+        if err["avg"] is None:
+            lines.append(
+                f"  - 24-well {err['well_24']} (96-well {err['well_96_1']}={err['v1']}, "
+                f"{err['well_96_2']}={err['v2']}) | {err['reason']}"
+            )
+        else:
+            lines.append(
+                f"  - 24-well {err['well_24']} (96-well {err['well_96_1']}={err['v1']:.3f}, "
+                f"{err['well_96_2']}={err['v2']:.3f}) | Avg: {err['avg']:.3f} | "
+                f"Diff: ±{err['pct_diff'] * 100:.1f}% (limit: {tol_pct:.1f}%)"
+            )
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
+
+def show_plate_error_plot(
+    parsed: dict,
+    input_csv: str | Path,
+    replicate_tolerance: float = 0.10,
+    save_path: str | Path | None = None,
+) -> None:
+    """
+    Display a matplotlib 24-well plate layout popup highlighting wells whose
+    duplicate OD measurements exceed replicate_tolerance (default 10%).
+    """
+    errors = parsed.get("duplicate_errors", [])
+    error_map = {err["well_24"]: err for err in errors}
+    wells_growth = parsed["wells_growth"]
+    tol_pct = replicate_tolerance * 100.0
+
+    fig, ax = plt.subplots(figsize=(10.5, 6.8))
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#F8F9FA")
+
+    num_rows, num_cols = 4, 6
+
+    # Outer plate frame
+    plate_frame = FancyBboxPatch(
+        (-0.55, -0.55),
+        num_cols + 0.1,
+        num_rows + 0.1,
+        boxstyle="round,pad=0.05,rounding_size=0.15",
+        linewidth=1.5,
+        edgecolor="#7F8C8D",
+        facecolor="#FFFFFF",
+    )
+    ax.add_patch(plate_frame)
+
+    for r in range(num_rows):
+        row_label = chr(65 + r)
+        y = (num_rows - 1) - r
+        for c in range(num_cols):
+            well = f"{row_label}{c + 1}"
+            val_str = str(wells_growth[r * num_cols + c]).strip()
+
+            if well in error_map:
+                err = error_map[well]
+                facecolor = "#E74C3C"
+                edgecolor = "#922B21"
+                text_color = "#FFFFFF"
+                if err["avg"] is None:
+                    detail = f"{err['well_96_1']}: {err['v1']}\n{err['well_96_2']}: {err['v2']}\nMISSING"
+                else:
+                    detail = (
+                        f"{err['well_96_1']}: {err['v1']:.2f} | {err['well_96_2']}: {err['v2']:.2f}\n"
+                        f"Avg: {err['avg']:.2f} (±{err['pct_diff'] * 100:.1f}%)"
+                    )
+                label_text = f"{well}\n{detail}"
+                fontsize = 7.5
+            elif val_str == "":
+                facecolor = "#EBF5FB" if well == "A6" else "#F2F3F4"
+                edgecolor = "#85C1E9" if well == "A6" else "#BDC3C7"
+                text_color = "#2874A6" if well == "A6" else "#7F8C8D"
+                label_text = f"{well}\nBLANK" if well == "A6" else f"{well}\n--"
+                fontsize = 8.5 if well == "A6" else 9
+            else:
+                facecolor = "#D5F5E3"
+                edgecolor = "#1E8449"
+                text_color = "#145A32"
+                label_text = f"{well}\nAvg: {float(val_str):.2f}"
+                fontsize = 8.5
+
+            box = FancyBboxPatch(
+                (c - 0.43, y - 0.40),
+                0.86,
+                0.80,
+                boxstyle="round,pad=0.02,rounding_size=0.12",
+                linewidth=1.8 if well in error_map else 1.2,
+                edgecolor=edgecolor,
+                facecolor=facecolor,
+            )
+            ax.add_patch(box)
+            ax.text(
+                c,
+                y,
+                label_text,
+                ha="center",
+                va="center",
+                color=text_color,
+                fontsize=fontsize,
+                fontweight="bold" if well in error_map else "normal",
+                linespacing=1.25,
+            )
+
+    ax.set_xlim(-0.7, num_cols - 0.3)
+    ax.set_ylim(-0.7, num_rows - 0.3)
+    ax.set_xticks(range(num_cols))
+    ax.set_xticklabels([str(c + 1) for c in range(num_cols)], fontsize=11, fontweight="bold")
+    ax.xaxis.tick_top()
+    ax.set_yticks(range(num_rows))
+    ax.set_yticklabels([chr(65 + (num_rows - 1 - r)) for r in range(num_rows)], fontsize=11, fontweight="bold")
+    ax.tick_params(length=0, pad=8)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+    flagged_list = ", ".join(err["well_24"] for err in errors)
+    ax.set_title(
+        f"Duplicate OD Error (>{tol_pct:.0f}% deviation from average)\n"
+        f"File: {Path(input_csv).name}  |  Flagged 24-well(s): {flagged_list}",
+        fontsize=12,
+        fontweight="bold",
+        color="#922B21",
+        pad=24,
+    )
+
+    legend_handles = [
+        FancyBboxPatch((0, 0), 1, 1, facecolor="#E74C3C", edgecolor="#922B21", label=f"Error (>{tol_pct:.0f}% diff)"),
+        FancyBboxPatch((0, 0), 1, 1, facecolor="#D5F5E3", edgecolor="#1E8449", label="Valid"),
+        FancyBboxPatch((0, 0), 1, 1, facecolor="#F2F3F4", edgecolor="#BDC3C7", label="Empty"),
+    ]
+    ax.legend(handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, -0.10), ncol=3, frameon=False, fontsize=10)
+
+    if fig.canvas.manager is not None:
+        fig.canvas.manager.set_window_title(f"OD Replicate Error - {Path(input_csv).name}")
+
+    plt.tight_layout()
+    if save_path is not None:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+    else:
+        plt.show()
+
+
+def parse_od_csv(filepath: str | Path, replicate_tolerance: float = 0.10) -> dict:
     """Auto-detect EnSight vs Growth Profiler CSV format and parse well measurements."""
     with open(filepath, mode="r", encoding="utf-8-sig") as f:
         first_line = f.readline().strip().lower()
 
     if first_line.startswith("ensight"):
-        return parse_ensight_od_csv(filepath)
+        return parse_ensight_od_csv(filepath, replicate_tolerance=replicate_tolerance)
     return parse_gp_od_csv(filepath)
 
 
@@ -284,7 +524,7 @@ def calculate_lynx_volumes(
     target_od: float = 1.0,
     target_volume: float | None = 300.0,
     min_dispense_volume: float = 10.0,
-    max_dispense_volume: float = 1250.0,
+    max_dispense_volume: float = 1200.0,
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> tuple[list[float], float]:
     """
@@ -327,21 +567,77 @@ def calculate_lynx_volumes(
     return dispense_volumes_sample, target_volume
 
 
-def build_lynx_grid(volumes: list[float], num_wells: int) -> list[list[str]]:
+def split_volume_across_4_tips(
+    total_vol: float,
+    min_tip_volume: float = 10.0,
+    max_tip_volume: float = 300.0,
+) -> tuple[float, float, float, float]:
+    """
+    Split a 24-well total volume across its 4 corresponding tips in a 96-well head
+    (e.g. A1, A2, B1, B2 for 24-well A1), respecting min_tip_volume and max_tip_volume.
+
+    Uses up to 4 tips so each active tip dispenses at least min_tip_volume (and at most
+    max_tip_volume), distributing any 0.01 uL rounding remainder so the 4 tips sum
+    exactly to round(total_vol, 2).
+    """
+    total_vol = max(0.0, min(total_vol, 4.0 * max_tip_volume))
+    if total_vol <= 0.0:
+        return (0.0, 0.0, 0.0, 0.0)
+
+    if min_tip_volume > 0:
+        num_tips = max(1, min(4, int(total_vol // min_tip_volume)))
+    else:
+        num_tips = 4
+
+    total_cents = round(total_vol * 100)
+    base_cents, remainder = divmod(total_cents, num_tips)
+    tips = [
+        (base_cents + (1 if i < remainder else 0)) / 100.0
+        for i in range(num_tips)
+    ]
+    tips.extend([0.0] * (4 - num_tips))
+    return (tips[0], tips[1], tips[2], tips[3])
+
+
+def build_lynx_grid(
+    volumes: list[float],
+    num_wells: int,
+    min_tip_volume: float = 10.0,
+    max_tip_volume: float = 300.0,
+) -> list[list[str]]:
     """
     Format well volumes into the Lynx CSV grid format:
-      - `VI;6;4` for 24-well (A1..D6)
+      - `VI;12;8` for 24-well plates dispensed with a 96-well head (each 24-well
+        position maps to its 2x2 block of 4 tips, e.g. A1 -> A1, A2, B1, B2)
       - `VI;12;8` for 96-well (A1..H12)
       - `VI;24;16` for 384-well (A1..P24)
     """
     if num_wells == 384:
         lynx_rows, lynx_cols = 16, 24
-    elif num_wells == 24:
-        lynx_rows, lynx_cols = 4, 6
     else:
         lynx_rows, lynx_cols = 8, 12
+
     header = [f"VI;{lynx_cols};{lynx_rows}"] + [str(i) for i in range(1, lynx_cols + 1)]
     grid = [header]
+
+    if num_wells == 24:
+        grid_vals = [[0.0 for _ in range(12)] for _ in range(8)]
+        for r in range(4):
+            for c in range(6):
+                t0, t1, t2, t3 = split_volume_across_4_tips(
+                    volumes[r * 6 + c],
+                    min_tip_volume=min_tip_volume,
+                    max_tip_volume=max_tip_volume,
+                )
+                grid_vals[2 * r][2 * c] = t0
+                grid_vals[2 * r][2 * c + 1] = t1
+                grid_vals[2 * r + 1][2 * c] = t2
+                grid_vals[2 * r + 1][2 * c + 1] = t3
+
+        for row_index in range(8):
+            row_label = chr(65 + row_index)
+            grid.append([row_label] + [f"{v:.2f}" for v in grid_vals[row_index]])
+        return grid
 
     for row_index in range(lynx_rows):
         row_label = chr(65 + row_index)
@@ -360,14 +656,29 @@ def create_lynx_csvs(
     target_od: float = 1.0,
     target_volume: float | None = 300.0,
     min_dispense_volume: float = 10.0,
-    max_dispense_volume: float = 1250.0,
+    max_dispense_volume: float = 1200.0,
     final_plate_volume: float = 1000.0,
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
+    replicate_tolerance: float = 0.10,
+    ignore_replicate_errors: bool = False,
 ) -> dict:
     """
     End-to-end processing of an OD CSV file into Lynx Sample and Saline CSV files.
     """
-    parsed = parse_od_csv(input_csv)
+    parsed = parse_od_csv(input_csv, replicate_tolerance=replicate_tolerance)
+    duplicate_errors = parsed.get("duplicate_errors", [])
+    if duplicate_errors and not ignore_replicate_errors:
+        return {
+            "parsed": parsed,
+            "target_volume": target_volume,
+            "final_plate_volume": final_plate_volume,
+            "sample_volumes": [],
+            "saline_volumes": [],
+            "sample_csv": None,
+            "saline_csv": None,
+            "duplicate_errors": duplicate_errors,
+        }
+
     num_wells = parsed["num_wells"]
     wells_growth = parsed["wells_growth"]
 
@@ -393,8 +704,19 @@ def create_lynx_csvs(
     output_filepath_sample = output_dir / output_filename_sample
     output_filepath_saline = output_dir / output_filename_saline
 
-    lynx_data_sample = build_lynx_grid(sample_vols, num_wells)
-    lynx_data_saline = build_lynx_grid(saline_vols, num_wells)
+    max_tip_volume = max_dispense_volume / 4.0 if num_wells == 24 else max_dispense_volume
+    lynx_data_sample = build_lynx_grid(
+        sample_vols,
+        num_wells,
+        min_tip_volume=min_dispense_volume,
+        max_tip_volume=max_tip_volume,
+    )
+    lynx_data_saline = build_lynx_grid(
+        saline_vols,
+        num_wells,
+        min_tip_volume=min_dispense_volume,
+        max_tip_volume=max_tip_volume,
+    )
 
     with open(output_filepath_sample, mode="w", newline="") as file:
         writer = csv.writer(file)
@@ -412,6 +734,7 @@ def create_lynx_csvs(
         "saline_volumes": saline_vols,
         "sample_csv": output_filepath_sample,
         "saline_csv": output_filepath_saline,
+        "duplicate_errors": duplicate_errors,
     }
 
 
@@ -457,8 +780,8 @@ def main():
     parser.add_argument(
         "--max-volume",
         type=float,
-        default=1250.0,
-        help="Maximum dispense volume in µL (default: 1250.0).",
+        default=1200.0,
+        help="Maximum total dispense volume per well in µL (default: 1200.0 = 4 x 300 µL tips for 24-well).",
     )
     parser.add_argument(
         "--final-volume",
@@ -471,6 +794,22 @@ def main():
         type=float,
         default=DEFAULT_PATH_LENGTH_CM,
         help="Optical path length in cm for well-to-1cm-cuvette OD correction (default: 0.55 for Costar 200 µL).",
+    )
+    parser.add_argument(
+        "--replicate-tolerance",
+        type=float,
+        default=0.10,
+        help="Maximum allowed relative deviation of duplicate OD readings from their average (default: 0.10 = 10%%).",
+    )
+    parser.add_argument(
+        "--ignore-replicate-errors",
+        action="store_true",
+        help="Generate Lynx CSVs even if duplicate OD measurements exceed --replicate-tolerance.",
+    )
+    parser.add_argument(
+        "--no-plot",
+        action="store_true",
+        help="Suppress the matplotlib popup window on replicate OD errors.",
     )
 
     args = parser.parse_args()
@@ -485,9 +824,19 @@ def main():
         max_dispense_volume=args.max_volume,
         final_plate_volume=args.final_volume,
         path_length_cm=args.path_length,
+        replicate_tolerance=args.replicate_tolerance,
+        ignore_replicate_errors=args.ignore_replicate_errors,
     )
 
     parsed = result["parsed"]
+    duplicate_errors = result.get("duplicate_errors", [])
+    if duplicate_errors:
+        print(format_plate_error_visualization(parsed, replicate_tolerance=args.replicate_tolerance))
+        if not args.no_plot:
+            show_plate_error_plot(parsed, input_csv=args.input_csv, replicate_tolerance=args.replicate_tolerance)
+        if not args.ignore_replicate_errors:
+            print("Aborting: Lynx CSV files were NOT created. Re-run with --ignore-replicate-errors to override.")
+            sys.exit(1)
     resuspension_vol = result["target_volume"]
     od_factor = 1.0 / args.path_length if args.path_length > 0 else 1.0
     vol_mode = "auto" if args.auto_volume else "manual"
@@ -525,6 +874,7 @@ def main():
         print(f"Warning: clamped to dispense limits on: {', '.join(clamped_wells)}")
     print(f"Lynx Sample CSV created at: {result['sample_csv']}")
     print(f"Lynx Saline CSV created at: {result['saline_csv']}")
+    sys.exit(0)
 
 
 if __name__ == "__main__":

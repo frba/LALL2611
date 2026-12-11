@@ -28,7 +28,7 @@ jobs:
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip
-        python -m pip install pyinstaller
+        python -m pip install pyinstaller matplotlib
 
     - name: 🔨 Package Application with PyInstaller
       run: pyinstaller --onefile --name normalize_od_to_lynx normalize_od_to_lynx.py
