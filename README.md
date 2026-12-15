@@ -14,21 +14,16 @@ Automates OD600 normalization from **EnSight** (or Growth Profiler) plate-reader
    - Holds up to **20 samples** (`A1–A5`, `B1–B5`, `C1–C5`, `D1–D5`).
    - Column 6 (`A6` blank at 96-well `A11/A12`, plus empty wells `B6–D6`) is ignored (`0.00 µL` dispensed).
 
-2. **96-Well EnSight Measurement Plate (4 reads per sample):**
-   - Each 24-well sample maps to a **2×2 block** on the 96-well plate (for example, 24-well `A1` → 96-well `A1, A2, B1, B2`):
-     - **Even rows (`A, C, E, G`)**: **1/5 dilution** duplicate pair (×5).
-     - **Odd rows (`B, D, F, H`)**: **1/10 dilution** duplicate pair (×10).
-   - **Blank subtraction (per dilution):**
-     - The average of **`A11` & `A12`** (1/5 blank) is subtracted from all sample readings in rows **`A, C, E, G`**.
-     - The average of **`B11` & `B12`** (1/10 blank) is subtracted from all sample readings in rows **`B, D, F, H`**.
-   - **EnSight precision selection:** After blank subtraction, the script selects the most reliable measurement in priority order (since EnSight loses linearity above `1.0` and below `0.1`):
-     1. **Preferred range `[0.2, 1.0]`**: Uses whichever dilution has both replicates inside `[0.2, 1.0]`. If both `1/5` and `1/10` are in range and valid, it checks that their undiluted estimates agree within **10%** and averages both.
-     2. **Acceptable range `[0.1, 1.0]`**: Used if neither dilution falls in `[0.2, 1.0]`.
-     3. **Out of range**: If **neither** dilution falls inside `[0.1, 1.0]`, the well is flagged as an error.
+2. **96-Well EnSight Measurement Plate (4 replicates per sample, all `1/10` diluted):**
+   - Each 24-well sample maps to its **2×2 block** of 4 replicates on the 96-well plate (for example, 24-well `A1` → 96-well `A1, A2, B1, B2`), all diluted **1/10** (×10).
+   - **Blank subtraction:** The average of **`A11, A12, B11, B12`** is subtracted from all sample readings (clamped at `≥ 0.0`).
+   - **Validation (before path-length correction):**
+     1. **EnSight range `[0.1, 1.0]`**: All 4 blank-subtracted replicates must fall inside `[0.1, 1.0]`; otherwise the well is flagged in **orange** (`Out of Range`).
+     2. **Replicate agreement (`≤ 10%`)**: All 4 replicates must be within `10%` of their average (`--replicate-tolerance 0.10`); otherwise the well is flagged in **red**.
 
 3. **Path-Length Correction & Volume Calculation:**
-   - **1 cm cuvette correction:** Costar 200 µL wells have a `0.55 cm` optical path length (vs. `1.0 cm` in a cuvette), so the undiluted OD is corrected by:
-     $$\text{OD}_{1\text{cm}} = \text{OD}_{\text{undiluted}} \times \frac{1}{0.55}$$
+   - **1 cm cuvette correction:** Costar 200 µL wells have a `0.56 cm` optical path length (vs. `1.0 cm` in a cuvette). After blank subtraction and EnSight `[0.1, 1.0]` range selection, each OD is multiplied by `1 / 0.56` (along with its dilution factor):
+     $$\text{OD}_{1\text{cm}} = (\text{OD}_{\text{raw}} - \text{OD}_{\text{blank}}) \times \text{dilution} \times \frac{1}{0.56}$$
    - **Sample volume:**
      $$V_{\text{sample}} = \frac{\text{Resuspension Volume} \times \text{OD}_{\text{target}}}{\text{OD}_{1\text{cm}}}$$
      Clamped between `--min-volume` (**10.0 µL**) and `--max-volume` (**1200.0 µL** = `4 × 300 µL` tips).
@@ -88,7 +83,7 @@ normalize_od_to_lynx.exe path\to\OD600-96.csv
 | `--min-volume` | `10.0` | Minimum dispense volume per active tip (µL) |
 | `--max-volume` | `1200.0` | Maximum total dispense volume per well (µL; `4 × 300 µL` tips) |
 | `--final-volume` | `1000.0` | Total final plate volume per well, Sample + Saline (µL) |
-| `--path-length` | `0.55` | Optical path length in cm (`OD_1cm = OD_undiluted * 1 / path_length`) |
+| `--path-length` | `0.56` | Optical path length in cm (`OD_1cm = OD_blank_sub * dilution * 1 / path_length`) |
 | `--replicate-tolerance` | `0.10` | Max allowed relative deviation from average (`10%`) |
 | `--ignore-replicate-errors` | `false` | Write Lynx CSVs even if validation errors are flagged |
 | `--no-plot` | `false` | Suppress the `matplotlib` popup window on validation errors |
