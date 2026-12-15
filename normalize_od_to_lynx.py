@@ -605,7 +605,7 @@ def compute_auto_target_volume(
 def calculate_lynx_volumes(
     wells_growth: list[str | float],
     target_od: float = 1.0,
-    target_volume: float | None = 300.0,
+    target_volume: float | None = 1000.0,
     min_dispense_volume: float = 10.0,
     max_dispense_volume: float = 1200.0,
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
@@ -737,7 +737,7 @@ def create_lynx_csvs(
     input_csv: str | Path,
     output_dir: str | Path | None = None,
     target_od: float = 1.0,
-    target_volume: float | None = 300.0,
+    target_volume: float | None = 1000.0,
     min_dispense_volume: float = 10.0,
     max_dispense_volume: float = 1200.0,
     final_plate_volume: float = 1000.0,
@@ -763,6 +763,7 @@ def create_lynx_csvs(
             "saline_volumes": [],
             "sample_csv": None,
             "saline_csv": None,
+            "od_csv": None,
             "duplicate_errors": duplicate_errors,
         }
 
@@ -789,8 +790,10 @@ def create_lynx_csvs(
     original_name = Path(input_csv).name
     output_filename_sample = f"Sample_{original_name}"
     output_filename_saline = f"Saline_{original_name}"
+    output_filename_od = f"OD_{original_name}"
     output_filepath_sample = output_dir / output_filename_sample
     output_filepath_saline = output_dir / output_filename_saline
+    output_filepath_od = output_dir / output_filename_od
 
     max_tip_volume = max_dispense_volume / 4.0 if num_wells == 24 else max_dispense_volume
     lynx_data_sample = build_lynx_grid(
@@ -814,6 +817,23 @@ def create_lynx_csvs(
         writer = csv.writer(file)
         writer.writerows(lynx_data_saline)
 
+    od_scale = 1.0 if parsed.get("path_length_applied") else (1.0 / path_length_cm if path_length_cm > 0 else 1.0)
+    with open(output_filepath_od, mode="w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["Well", "OD_1cm", "Sample_uL", "Saline_uL", "Final_OD"])
+        for well, od_str, s_vol, sal_vol in zip(
+            parsed["well_labels"],
+            wells_growth,
+            sample_vols,
+            saline_vols,
+        ):
+            if str(od_str).strip() == "":
+                writer.writerow([well, "", f"{s_vol:.2f}", f"{sal_vol:.2f}", "0.000"])
+            else:
+                od_1cm = float(od_str) * od_scale
+                final_od = (od_1cm * s_vol / used_target_volume) if used_target_volume > 0 else 0.0
+                writer.writerow([well, f"{od_1cm:.3f}", f"{s_vol:.2f}", f"{sal_vol:.2f}", f"{final_od:.3f}"])
+
     return {
         "parsed": parsed,
         "target_volume": used_target_volume,
@@ -822,6 +842,7 @@ def create_lynx_csvs(
         "saline_volumes": saline_vols,
         "sample_csv": output_filepath_sample,
         "saline_csv": output_filepath_saline,
+        "od_csv": output_filepath_od,
         "duplicate_errors": duplicate_errors,
     }
 
@@ -851,8 +872,8 @@ def main():
         "--target-volume",
         dest="target_volume",
         type=float,
-        default=200.0,
-        help="Resuspension volume in µL after spinning down (default: 200.0).",
+        default=None,
+        help="Target volume in µL used to reach --target-od (default: matches --final-volume = 1000.0 µL).",
     )
     parser.add_argument(
         "--auto-volume",
@@ -901,7 +922,7 @@ def main():
     )
 
     args = parser.parse_args()
-    requested_volume = None if args.auto_volume else args.target_volume
+    requested_volume = None if args.auto_volume else (args.target_volume if args.target_volume is not None else args.final_volume)
 
     result = create_lynx_csvs(
         input_csv=args.input_csv,
@@ -969,6 +990,7 @@ def main():
         print(f"Warning: clamped to dispense limits on: {', '.join(clamped_wells)}")
     print(f"Lynx Sample CSV created at: {result['sample_csv']}")
     print(f"Lynx Saline CSV created at: {result['saline_csv']}")
+    print(f"OD Summary CSV created at : {result['od_csv']}")
     sys.exit(0)
 
 

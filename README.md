@@ -52,7 +52,7 @@ When running from Momentum (where console output is hidden), any validation fail
 
 ## Output Files & Save Location
 
-- **Filenames:** `Sample_<original_filename>` and `Saline_<original_filename>` (exact input filename preserved, no timestamp).
+- **Filenames:** `Sample_<original_filename>`, `Saline_<original_filename>`, and `OD_<original_filename>` (exact input filename preserved, no timestamp). `OD_<original_filename>` lists `Well, OD_1cm, Sample_uL, Saline_uL, Final_OD` for each well.
 - **Output Directory:**
   1. Uses `-o` / `--output-dir` if specified.
   2. Otherwise saves to `W:\INSTRUMENTS\LYNX\LALL2611` if that folder exists.
@@ -78,7 +78,7 @@ normalize_od_to_lynx.exe path\to\OD600-96.csv
 | `input_csv` | *(required)* | Path to the EnSight or Growth Profiler CSV file |
 | `-o`, `--output-dir` | `W:\INSTRUMENTS\LYNX\LALL2611` (or exe folder) | Output directory for generated CSVs |
 | `--target-od` | `1.0` | Target OD after resuspension |
-| `--resuspension-volume`, `--target-volume` | `200.0` | Resuspension volume (µL) after spinning down |
+| `--resuspension-volume`, `--target-volume` | `1000.0` (matches `--final-volume`) | Target volume (µL) used to reach `--target-od` |
 | `--auto-volume` | `false` | Auto-scale resuspension volume to fit `--max-volume` |
 | `--min-volume` | `10.0` | Minimum dispense volume per active tip (µL) |
 | `--max-volume` | `1200.0` | Maximum total dispense volume per well (µL; `4 × 300 µL` tips) |
