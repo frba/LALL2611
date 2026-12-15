@@ -138,7 +138,7 @@ def parse_gp_od_csv(filepath: str | Path) -> dict:
 
 def parse_ensight_od_csv(
     filepath: str | Path,
-    replicate_tolerance: float = 0.10,
+    replicate_tolerance: float = 0.15,
     dilution: float = DEFAULT_DILUTION,
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> dict:
@@ -228,7 +228,7 @@ def _average_blank(values: list[str]) -> float:
 
 def convert_96_to_24(
     parsed: dict,
-    replicate_tolerance: float = 0.10,
+    replicate_tolerance: float = 0.15,
     dilution: float = DEFAULT_DILUTION,
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> dict:
@@ -242,7 +242,7 @@ def convert_96_to_24(
       (e.g., 24-well A1 -> 96-well A1, A2, B1, B2), all diluted 1/10:
         1. Subtract blank (clamped at >= 0.0).
         2. Check that all 4 readings are inside EnSight's reliable range [0.1, 1.0].
-        3. Check that all 4 readings are within `replicate_tolerance` (10%) of their average.
+        3. Check that all 4 readings are within `replicate_tolerance` (15%) of their average.
         4. Multiply average by dilution factor (10) and (1 / path_length_cm) (1 / 0.56).
     """
     wells_96 = parsed["wells_growth"]
@@ -371,7 +371,7 @@ def convert_96_to_24(
     }
 
 
-def format_plate_error_visualization(parsed: dict, replicate_tolerance: float = 0.10) -> str:
+def format_plate_error_visualization(parsed: dict, replicate_tolerance: float = 0.15) -> str:
     """Render an ASCII plate layout visualization highlighting wells with replicate OD errors."""
     errors = parsed.get("duplicate_errors", [])
     error_map = {err["well_24"]: err for err in errors}
@@ -413,12 +413,12 @@ def format_plate_error_visualization(parsed: dict, replicate_tolerance: float = 
 def show_plate_error_plot(
     parsed: dict,
     input_csv: str | Path,
-    replicate_tolerance: float = 0.10,
+    replicate_tolerance: float = 0.15,
     save_path: str | Path | None = None,
 ) -> None:
     """
     Display a matplotlib 24-well plate layout popup highlighting wells whose
-    duplicate OD measurements exceed replicate_tolerance (default 10%).
+    duplicate OD measurements exceed replicate_tolerance (default 15%).
     """
     errors = parsed.get("duplicate_errors", [])
     error_map = {err["well_24"]: err for err in errors}
@@ -554,7 +554,7 @@ def show_plate_error_plot(
 
 def parse_od_csv(
     filepath: str | Path,
-    replicate_tolerance: float = 0.10,
+    replicate_tolerance: float = 0.15,
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> dict:
     """Auto-detect EnSight vs Growth Profiler CSV format and parse well measurements."""
@@ -742,7 +742,7 @@ def create_lynx_csvs(
     max_dispense_volume: float = 1200.0,
     final_plate_volume: float = 1000.0,
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
-    replicate_tolerance: float = 0.10,
+    replicate_tolerance: float = 0.15,
     ignore_replicate_errors: bool = False,
 ) -> dict:
     """
@@ -886,8 +886,8 @@ def main():
     parser.add_argument(
         "--replicate-tolerance",
         type=float,
-        default=0.10,
-        help="Maximum allowed relative deviation of duplicate OD readings from their average (default: 0.10 = 10%%).",
+        default=0.15,
+        help="Maximum allowed relative deviation of replicate OD readings from their average (default: 0.15 = 15%%).",
     )
     parser.add_argument(
         "--ignore-replicate-errors",

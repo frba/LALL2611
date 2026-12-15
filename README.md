@@ -19,7 +19,7 @@ Automates OD600 normalization from **EnSight** (or Growth Profiler) plate-reader
    - **Blank subtraction:** The average of **`A11, A12, B11, B12`** is subtracted from all sample readings (clamped at `≥ 0.0`).
    - **Validation (before path-length correction):**
      1. **EnSight range `[0.1, 1.0]`**: All 4 blank-subtracted replicates must fall inside `[0.1, 1.0]`; otherwise the well is flagged in **orange** (`Out of Range`).
-     2. **Replicate agreement (`≤ 10%`)**: All 4 replicates must be within `10%` of their average (`--replicate-tolerance 0.10`); otherwise the well is flagged in **red**.
+     2. **Replicate agreement (`≤ 15%`)**: All 4 replicates must be within `15%` of their average (`--replicate-tolerance 0.15`); otherwise the well is flagged in **red**.
 
 3. **Path-Length Correction & Volume Calculation:**
    - **1 cm cuvette correction:** Costar 200 µL wells have a `0.56 cm` optical path length (vs. `1.0 cm` in a cuvette). After blank subtraction and EnSight `[0.1, 1.0]` range selection, each OD is multiplied by `1 / 0.56` (along with its dilution factor):
@@ -43,7 +43,7 @@ When running from Momentum (where console output is hidden), any validation fail
 
 ![OD Validation Error Popup Example](docs/error_popup_example.png)
 
-- **Red (`Replicate/Dilution Error >10%`)**: Duplicate reads (or valid `1/5` vs `1/10` undiluted estimates) differ by more than `10%` of their average, or one replicate is missing.
+- **Red (`Replicate/Dilution Error >15%`)**: Replicate reads differ by more than `15%` of their average, or one or more replicates are missing.
 - **Orange (`Out of Range [0.1, 1.0]`)**: Neither `1/5` nor `1/10` fell within EnSight's `[0.1, 1.0]` reliable range.
 - **Green (`Valid`)**: Passed validation; shows the undiluted average OD.
 - **Light Blue (`Blank`) / Gray (`Empty`)**: `A6` blank and empty column 6 wells (`0.00 µL`).
@@ -84,7 +84,7 @@ normalize_od_to_lynx.exe path\to\OD600-96.csv
 | `--max-volume` | `1200.0` | Maximum total dispense volume per well (µL; `4 × 300 µL` tips) |
 | `--final-volume` | `1000.0` | Total final plate volume per well, Sample + Saline (µL) |
 | `--path-length` | `0.56` | Optical path length in cm (`OD_1cm = OD_blank_sub * dilution * 1 / path_length`) |
-| `--replicate-tolerance` | `0.10` | Max allowed relative deviation from average (`10%`) |
+| `--replicate-tolerance` | `0.15` | Max allowed relative deviation from average (`15%`) |
 | `--ignore-replicate-errors` | `false` | Write Lynx CSVs even if validation errors are flagged |
 | `--no-plot` | `false` | Suppress the `matplotlib` popup window on validation errors |
 
