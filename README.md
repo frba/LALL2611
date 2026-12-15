@@ -18,7 +18,10 @@ Automates OD600 normalization from **EnSight** (or Growth Profiler) plate-reader
    - Each 24-well sample maps to a **2×2 block** on the 96-well plate (for example, 24-well `A1` → 96-well `A1, A2, B1, B2`):
      - **Even rows (`A, C, E, G`)**: **1/5 dilution** duplicate pair (×5).
      - **Odd rows (`B, D, F, H`)**: **1/10 dilution** duplicate pair (×10).
-   - **EnSight precision selection:** EnSight loses linearity above `1.0` and below `0.1`. For each sample, the script selects the most reliable measurement in priority order:
+   - **Blank subtraction (per dilution):**
+     - The average of **`A11` & `A12`** (1/5 blank) is subtracted from all sample readings in rows **`A, C, E, G`**.
+     - The average of **`B11` & `B12`** (1/10 blank) is subtracted from all sample readings in rows **`B, D, F, H`**.
+   - **EnSight precision selection:** After blank subtraction, the script selects the most reliable measurement in priority order (since EnSight loses linearity above `1.0` and below `0.1`):
      1. **Preferred range `[0.2, 1.0]`**: Uses whichever dilution has both replicates inside `[0.2, 1.0]`. If both `1/5` and `1/10` are in range and valid, it checks that their undiluted estimates agree within **10%** and averages both.
      2. **Acceptable range `[0.1, 1.0]`**: Used if neither dilution falls in `[0.2, 1.0]`.
      3. **Out of range**: If **neither** dilution falls inside `[0.1, 1.0]`, the well is flagged as an error.

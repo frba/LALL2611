@@ -222,6 +222,16 @@ def parse_ensight_od_csv(
     return parsed
 
 
+def _average_blank(v1_str: str, v2_str: str) -> float:
+    """Compute the average of two blank wells (returns 0.0 if both are empty)."""
+    vals = []
+    for s in (v1_str, v2_str):
+        s = str(s).strip()
+        if s != "":
+            vals.append(float(s))
+    return sum(vals) / len(vals) if vals else 0.0
+
+
 def _evaluate_replicate_pair(
     v1_str: str,
     v2_str: str,
@@ -229,14 +239,15 @@ def _evaluate_replicate_pair(
     well_96_2: str,
     dilution: float,
     replicate_tolerance: float,
+    blank: float = 0.0,
 ) -> dict:
-    """Evaluate a duplicate pair of raw EnSight OD readings at a given dilution factor."""
+    """Evaluate a duplicate pair of EnSight OD readings at a given dilution after blank subtraction."""
     label = f"1/{int(dilution)}" if dilution == int(dilution) else f"1/{dilution:g}"
     if v1_str == "" and v2_str == "":
         return {"empty": True, "label": label, "dilution": dilution}
 
     if v1_str == "" or v2_str == "":
-        present = float(v1_str or v2_str)
+        present = max(0.0, float(v1_str or v2_str) - blank)
         return {
             "empty": False,
             "missing": True,
@@ -254,8 +265,8 @@ def _evaluate_replicate_pair(
             "in_acceptable": False,
         }
 
-    f1 = float(v1_str)
-    f2 = float(v2_str)
+    f1 = max(0.0, float(v1_str) - blank)
+    f2 = max(0.0, float(v2_str) - blank)
     avg = (f1 + f2) / 2.0
     max_dev = max(abs(f1 - avg), abs(f2 - avg))
     pct_diff = (max_dev / abs(avg)) if avg != 0 else (1.0 if max_dev > 0 else 0.0)
@@ -313,6 +324,10 @@ def convert_96_to_24(
         for c in range(10)
     )
 
+    # Blank averages: A11/A12 for 1/5 (rows A,C,E,G), B11/B12 for 1/10 (rows B,D,F,H)
+    blank_top = _average_blank(wells_96[10], wells_96[11])
+    blank_bottom = _average_blank(wells_96[12 + 10], wells_96[12 + 11]) if has_bottom_row else 0.0
+
     well_labels_24 = []
     wells_24 = []
     selected_sources = []
@@ -367,6 +382,7 @@ def convert_96_to_24(
                 f"{row_top_label}{col2 + 1}",
                 dilution_top if has_bottom_row else 1.0,
                 replicate_tolerance,
+                blank=blank_top,
             )
             p_bot = _evaluate_replicate_pair(
                 str(wells_96[(r * 2 + 1) * 12 + col1]).strip(),
@@ -375,6 +391,7 @@ def convert_96_to_24(
                 f"{row_bot_label}{col2 + 1}",
                 dilution_bottom,
                 replicate_tolerance,
+                blank=blank_bottom,
             ) if has_bottom_row else {"empty": True}
 
             if p_top["empty"] and p_bot["empty"]:
@@ -490,6 +507,8 @@ def convert_96_to_24(
         "well_labels": well_labels_24,
         "wells_growth": wells_24,
         "selected_sources": selected_sources,
+        "blank_top": blank_top,
+        "blank_bottom": blank_bottom,
         "has_duplicates": True,
         "duplicate_errors": duplicate_errors,
         "out_of_range_warnings": out_of_range_warnings,
@@ -1056,6 +1075,8 @@ def main():
     elif "Measurement Date" in parsed["metadata"]:
         print(f"Measurement Date    : {parsed['metadata']['Measurement Date']}")
     print(f"Target OD           : {args.target_od} | Path Length: {args.path_length} cm (OD factor: {od_factor:.4f}x)")
+    if "blank_top" in parsed:
+        print(f"Blank Subtracted    : 1/5 (A11/A12) = {parsed['blank_top']:.3f} | 1/10 (B11/B12) = {parsed['blank_bottom']:.3f}")
     print(f"Resuspension Volume : {resuspension_vol:.2f} µL ({vol_mode}) | Final Plate Volume: {args.final_volume:.2f} µL | Min: {args.min_volume:.2f} µL, Max: {args.max_volume:.2f} µL")
     print("-" * 80)
     print(f"{'Well':<6} {'Source':<10} {'OD (1cm)':>10} {'Sample (µL)':>15} {'Saline (µL)':>15} {'Final OD':>12}")
