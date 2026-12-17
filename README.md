@@ -14,12 +14,15 @@ Automates OD600 normalization from **EnSight** (or Growth Profiler) plate-reader
    - Holds up to **20 samples** (`A1–A5`, `B1–B5`, `C1–C5`, `D1–D5`).
    - Column 6 (`A6` blank at 96-well `A11/A12`, plus empty wells `B6–D6`) is ignored (`0.00 µL` dispensed).
 
-2. **96-Well EnSight Measurement Plate (4 replicates per sample, all `1/10` diluted):**
-   - Each 24-well sample maps to its **2×2 block** of 4 replicates on the 96-well plate (for example, 24-well `A1` → 96-well `A1, A2, B1, B2`), all diluted **1/10** (×10).
-   - **Blank subtraction:** The average of **`A11, A12, B11, B12`** is subtracted from all sample readings (clamped at `≥ 0.0`).
+2. **96-Well EnSight Measurement Plate (3 replicates per sample, all `1/10` diluted):**
+   - Each 24-well sample uses **3 wells** of its 2×2 block on the 96-well plate (ignoring the bottom-left well `B1, B3, B5...` to avoid broken tip `B3`):
+     - Sample 1 (`A1`): `A1, A2, B2`
+     - Sample 2 (`A2`): `A3, A4, B4`
+     - Sample 3 (`A3`): `A5, A6, B6` (and so on across rows `A/B, C/D, E/F, G/H`)
+   - **Blank subtraction:** The average of **`A11, A12, B12`** is subtracted from all sample readings (clamped at `≥ 0.0`).
    - **Validation (before path-length correction):**
-     1. **EnSight range `[0.1, 1.0]`**: All 4 blank-subtracted replicates must fall inside `[0.1, 1.0]`; otherwise the well is flagged in **orange** (`Out of Range`).
-     2. **Replicate agreement (`≤ 15%`)**: All 4 replicates must be within `15%` of their average (`--replicate-tolerance 0.15`); otherwise the well is flagged in **red**.
+     1. **EnSight range `[0.1, 1.0]`**: All 3 blank-subtracted replicates must fall inside `[0.1, 1.0]`; otherwise the well is flagged in **orange** (`Out of Range`).
+     2. **Replicate agreement (`≤ 15%`)**: All 3 replicates must be within `15%` of their average (`--replicate-tolerance 0.15`); otherwise the well is flagged in **red**.
 
 3. **Path-Length Correction & Volume Calculation:**
    - **1 cm cuvette correction:** Costar 200 µL wells have a `0.56 cm` optical path length (vs. `1.0 cm` in a cuvette). After blank subtraction and EnSight `[0.1, 1.0]` range selection, each OD is multiplied by `1 / 0.56` (along with its dilution factor):
@@ -31,9 +34,10 @@ Automates OD600 normalization from **EnSight** (or Growth Profiler) plate-reader
      $$V_{\text{saline}} = \max(0,\ V_{\text{final}} - V_{\text{sample}})$$
      Defaults to `V_final = 1000.0 µL` (`1 mL`), so `Sample + Saline = 1000 µL`. Empty/blank wells output `0.00 µL` for both.
 
-4. **96-Well Lynx 4-Tip Output (`VI;12;8`):**
+4. **96-Well Lynx 4-Tip Output (`VI;12;8`) & Avoiding Broken Tip `B3`:**
    - Each 24-well total volume is split across its **4 corresponding tips** (e.g., `A1, A2, B1, B2` for 24-well `A1`), with each tip capped at `300 µL` (`1200 µL` total per well).
-   - When a total volume is `< 40 µL` (so `V / 4 < 10 µL`), the script uses `1–3` active tips (`≥ 10 µL` each) and sets the remaining tips to `0.00 µL`. Rounding remainders (`0.01 µL`) are distributed so the 4 tips sum **exactly** to the well total.
+   - **Avoiding `B3` (24-well `A2`):** Whenever `A2`'s total volume is `≤ 900 µL` (`3 × 300 µL`), the volume is split across the 3 working tips (`A3, A4, B4`) and **`B3` is set to `0.00 µL`** (`≤ 250 µL/tip` when total `≤ 750 µL`). If total volume is `> 900 µL` (up to `1200 µL` = `4 × 300 µL` max), all 4 tips are used (`≤ 300 µL/tip`) so `B3`'s volume remains in the CSV for manual addition, and a warning is printed.
+   - When a total volume is `< 40 µL` (so `V / 4 < 10 µL`), the script uses `1–3` active tips (`≥ 10 µL` each) and sets the remaining tips to `0.00 µL`. Rounding remainders (`0.01 µL`) are distributed so the tips sum **exactly** to the well total.
 
 ---
 

@@ -24,6 +24,9 @@ DEFAULT_DILUTION = 10.0
 # EnSight reliable raw OD range after blank subtraction: [0.1, 1.0]
 ENSIGHT_MIN_ACCEPTABLE_OD = 0.1
 ENSIGHT_MAX_RELIABLE_OD = 1.0
+# Broken Lynx dispenser tip(s) to avoid when possible (without exceeding 300 uL/tip)
+AVOID_LYNX_TIPS = {"B3"}
+PREFERRED_MAX_TIP_VOLUME = 250.0
 
 
 def get_executable_dir() -> Path:
@@ -233,24 +236,28 @@ def convert_96_to_24(
     path_length_cm: float = DEFAULT_PATH_LENGTH_CM,
 ) -> dict:
     """
-    Map a 96-well EnSight measurement plate (4 replicates per sample at 1/10 dilution)
+    Map a 96-well EnSight measurement plate (3 replicates per sample at 1/10 dilution)
     back to its 24-well source plate (A1..D6).
 
-    - Blank is the average of A11, A12, B11, B12 and is subtracted from all sample readings.
+    - Uses 3 wells per 24-well sample (ignoring bottom-left well of each 2x2 block,
+      e.g., B1, B3, B5... to avoid broken B3):
+        * Sample 1 (A1): A1, A2, B2
+        * Sample 2 (A2): A3, A4, B4
+        * Sample 3 (A3): A5, A6, B6  ...and so on.
+    - Blank is the average of A11, A12, B12 and is subtracted from all sample readings.
     - Column 6 (A6 blank + B6-D6) is always ignored (0.00 uL dispense).
-    - Each of the 20 sample wells (A1-D5) maps to its 2x2 block on the 96-well plate
-      (e.g., 24-well A1 -> 96-well A1, A2, B1, B2), all diluted 1/10:
+    - For each of the 20 sample wells (A1-D5):
         1. Subtract blank (clamped at >= 0.0).
-        2. Check that all 4 readings are inside EnSight's reliable range [0.1, 1.0].
-        3. Check that all 4 readings are within `replicate_tolerance` (15%) of their average.
+        2. Check that all 3 readings are inside EnSight's reliable range [0.1, 1.0].
+        3. Check that all 3 readings are within `replicate_tolerance` (15%) of their average.
         4. Multiply average by dilution factor (10) and (1 / path_length_cm) (1 / 0.56).
     """
     wells_96 = parsed["wells_growth"]
     od_factor = 1.0 / path_length_cm if path_length_cm > 0 else 1.0
     dil_label = f"1/{int(dilution)}" if dilution == int(dilution) else f"1/{dilution:g}"
 
-    # Blank average from A11, A12, B11, B12
-    blank = _average_blank([wells_96[10], wells_96[11], wells_96[12 + 10], wells_96[12 + 11]])
+    # Blank average from A11, A12, B12 (same 3-well pattern, ignoring B11)
+    blank = _average_blank([wells_96[10], wells_96[11], wells_96[12 + 11]])
 
     well_labels_24 = []
     wells_24 = []
@@ -266,7 +273,7 @@ def convert_96_to_24(
             well_24 = f"{row_24_label}{c + 1}"
             well_labels_24.append(well_24)
 
-            # Column 6: A6 is blank (A11/A12/B11/B12), B6-D6 are empty/noise — always ignore
+            # Column 6: A6 is blank (A11/A12/B12), B6-D6 are empty/noise — always ignore
             if c == 5:
                 wells_24.append("")
                 selected_sources.append("BLANK" if well_24 == "A6" else "-")
@@ -276,13 +283,11 @@ def convert_96_to_24(
             coords = [
                 f"{row_top_label}{col1 + 1}",
                 f"{row_top_label}{col2 + 1}",
-                f"{row_bot_label}{col1 + 1}",
                 f"{row_bot_label}{col2 + 1}",
             ]
             raw_strs = [
                 str(wells_96[(r * 2) * 12 + col1]).strip(),
                 str(wells_96[(r * 2) * 12 + col2]).strip(),
-                str(wells_96[(r * 2 + 1) * 12 + col1]).strip(),
                 str(wells_96[(r * 2 + 1) * 12 + col2]).strip(),
             ]
 
@@ -292,7 +297,7 @@ def convert_96_to_24(
                 selected_sources.append("-")
                 continue
 
-            if len(present_vals) < 4:
+            if len(present_vals) < 3:
                 avg_raw = sum(present_vals) / len(present_vals)
                 wells_24.append(str(avg_raw * dilution * od_factor))
                 selected_sources.append(f"{dil_label}*")
@@ -309,7 +314,7 @@ def convert_96_to_24(
                 })
                 continue
 
-            avg_raw = sum(present_vals) / 4.0
+            avg_raw = sum(present_vals) / 3.0
             od_1cm = avg_raw * dilution * od_factor
             wells_24.append(str(od_1cm))
 
@@ -356,7 +361,7 @@ def convert_96_to_24(
 
     return {
         **parsed,
-        "mtp_type": f"24Wells (from 96Wells {dil_label} x4)",
+        "mtp_type": f"24Wells (from 96Wells {dil_label} x3)",
         "num_rows": 4,
         "num_columns": 6,
         "num_wells": 24,
@@ -470,8 +475,9 @@ def show_plate_error_plot(
                     facecolor = "#E74C3C"
                     edgecolor = "#922B21"
                     text_color = "#FFFFFF"
+                    vals_str = ", ".join(f"{v:.2f}" for v in vals)
                     detail = (
-                        f"{vals[0]:.2f}, {vals[1]:.2f}\n{vals[2]:.2f}, {vals[3]:.2f}\n"
+                        f"{vals_str}\n"
                         f"Avg: {err['avg']:.2f} (±{err['pct_diff'] * 100:.1f}%)"
                     )
                 label_text = f"{well}\n{detail}"
@@ -654,32 +660,42 @@ def split_volume_across_4_tips(
     total_vol: float,
     min_tip_volume: float = 10.0,
     max_tip_volume: float = 300.0,
+    avoid_tip_indices: tuple[int, ...] = (),
 ) -> tuple[float, float, float, float]:
     """
     Split a 24-well total volume across its 4 corresponding tips in a 96-well head
-    (e.g. A1, A2, B1, B2 for 24-well A1), respecting min_tip_volume and max_tip_volume.
+    (top-left, top-right, bottom-left, bottom-right; e.g. A1, A2, B1, B2 for 24-well A1),
+    respecting min_tip_volume and max_tip_volume.
 
-    Uses up to 4 tips so each active tip dispenses at least min_tip_volume (and at most
-    max_tip_volume), distributing any 0.01 uL rounding remainder so the 4 tips sum
-    exactly to round(total_vol, 2).
+    When `avoid_tip_indices` is set (e.g. `(2,)` to avoid B3 in well A2):
+      - If total_vol fits in the remaining working tips without exceeding max_tip_volume
+        (300 uL/tip, i.e. <= 900 uL across 3 tips), distributes only across those working
+        tips and sets the avoided tip to 0.00 uL.
+      - Otherwise (> 900 uL, up to 1200 uL = 4 x 300 uL max), falls back to all 4 tips
+        so no tip exceeds max_tip_volume (300 uL/tip), keeping the avoided tip's volume
+        in the CSV for manual addition.
     """
     total_vol = max(0.0, min(total_vol, 4.0 * max_tip_volume))
     if total_vol <= 0.0:
         return (0.0, 0.0, 0.0, 0.0)
 
-    if min_tip_volume > 0:
-        num_tips = max(1, min(4, int(total_vol // min_tip_volume)))
+    working = [i for i in range(4) if i not in avoid_tip_indices]
+    if working and total_vol <= len(working) * max_tip_volume:
+        active_pool = working
     else:
-        num_tips = 4
+        active_pool = [0, 1, 2, 3]
+
+    if min_tip_volume > 0:
+        num_tips = max(1, min(len(active_pool), int(total_vol // min_tip_volume)))
+    else:
+        num_tips = len(active_pool)
 
     total_cents = round(total_vol * 100)
     base_cents, remainder = divmod(total_cents, num_tips)
-    tips = [
-        (base_cents + (1 if i < remainder else 0)) / 100.0
-        for i in range(num_tips)
-    ]
-    tips.extend([0.0] * (4 - num_tips))
-    return (tips[0], tips[1], tips[2], tips[3])
+    result = [0.0, 0.0, 0.0, 0.0]
+    for i, tip_idx in enumerate(active_pool[:num_tips]):
+        result[tip_idx] = (base_cents + (1 if i < remainder else 0)) / 100.0
+    return (result[0], result[1], result[2], result[3])
 
 
 def build_lynx_grid(
@@ -687,6 +703,7 @@ def build_lynx_grid(
     num_wells: int,
     min_tip_volume: float = 10.0,
     max_tip_volume: float = 300.0,
+    avoid_tips: set[str] | None = None,
 ) -> list[list[str]]:
     """
     Format well volumes into the Lynx CSV grid format:
@@ -695,6 +712,9 @@ def build_lynx_grid(
       - `VI;12;8` for 96-well (A1..H12)
       - `VI;24;16` for 384-well (A1..P24)
     """
+    if avoid_tips is None:
+        avoid_tips = AVOID_LYNX_TIPS
+
     if num_wells == 384:
         lynx_rows, lynx_cols = 16, 24
     else:
@@ -707,10 +727,18 @@ def build_lynx_grid(
         grid_vals = [[0.0 for _ in range(12)] for _ in range(8)]
         for r in range(4):
             for c in range(6):
+                block_coords = [
+                    f"{chr(65 + 2 * r)}{2 * c + 1}",
+                    f"{chr(65 + 2 * r)}{2 * c + 2}",
+                    f"{chr(65 + 2 * r + 1)}{2 * c + 1}",
+                    f"{chr(65 + 2 * r + 1)}{2 * c + 2}",
+                ]
+                avoid_indices = tuple(i for i, coord in enumerate(block_coords) if coord in avoid_tips)
                 t0, t1, t2, t3 = split_volume_across_4_tips(
                     volumes[r * 6 + c],
                     min_tip_volume=min_tip_volume,
                     max_tip_volume=max_tip_volume,
+                    avoid_tip_indices=avoid_indices,
                 )
                 grid_vals[2 * r][2 * c] = t0
                 grid_vals[2 * r][2 * c + 1] = t1
@@ -834,6 +862,19 @@ def create_lynx_csvs(
                 final_od = (od_1cm * s_vol / used_target_volume) if used_target_volume > 0 else 0.0
                 writer.writerow([well, f"{od_1cm:.3f}", f"{s_vol:.2f}", f"{sal_vol:.2f}", f"{final_od:.3f}"])
 
+    manual_dispense_warnings = []
+    if num_wells == 24:
+        for tip_label in sorted(AVOID_LYNX_TIPS):
+            r_idx = ord(tip_label[0]) - 65 + 1  # +1 for header row
+            c_idx = int(tip_label[1:])          # col 1..12 matches CSV index 1..12
+            well_24 = f"{chr(65 + (r_idx - 1) // 2)}{(c_idx - 1) // 2 + 1}"
+            s_tip = float(lynx_data_sample[r_idx][c_idx])
+            sal_tip = float(lynx_data_saline[r_idx][c_idx])
+            if s_tip > 0:
+                manual_dispense_warnings.append(f"Sample {tip_label} ({s_tip:.2f} µL -> add manually to 24-well {well_24})")
+            if sal_tip > 0:
+                manual_dispense_warnings.append(f"Saline {tip_label} ({sal_tip:.2f} µL -> add manually to 24-well {well_24})")
+
     return {
         "parsed": parsed,
         "target_volume": used_target_volume,
@@ -844,6 +885,7 @@ def create_lynx_csvs(
         "saline_csv": output_filepath_saline,
         "od_csv": output_filepath_od,
         "duplicate_errors": duplicate_errors,
+        "manual_dispense_warnings": manual_dispense_warnings,
     }
 
 
@@ -958,7 +1000,7 @@ def main():
         print(f"Measurement Date    : {parsed['metadata']['Measurement Date']}")
     print(f"Target OD           : {args.target_od} | Path Length: {args.path_length} cm (OD factor: {od_factor:.4f}x)")
     if "blank" in parsed:
-        print(f"Blank Subtracted    : 1/10 (A11/A12/B11/B12) = {parsed['blank']:.3f}")
+        print(f"Blank Subtracted    : 1/10 (A11/A12/B12) = {parsed['blank']:.3f}")
     print(f"Resuspension Volume : {resuspension_vol:.2f} µL ({vol_mode}) | Final Plate Volume: {args.final_volume:.2f} µL | Min: {args.min_volume:.2f} µL, Max: {args.max_volume:.2f} µL")
     print("-" * 80)
     print(f"{'Well':<6} {'Source':<10} {'OD (1cm)':>10} {'Sample (µL)':>15} {'Saline (µL)':>15} {'Final OD':>12}")
@@ -988,6 +1030,8 @@ def main():
         print(f"Warning: raw OD outside EnSight [0.1, 1.0] range (*): {', '.join(parsed['out_of_range_warnings'])}")
     if clamped_wells:
         print(f"Warning: clamped to dispense limits on: {', '.join(clamped_wells)}")
+    if result.get("manual_dispense_warnings"):
+        print(f"Warning: broken tip could not be avoided (add manually): {'; '.join(result['manual_dispense_warnings'])}")
     print(f"Lynx Sample CSV created at: {result['sample_csv']}")
     print(f"Lynx Saline CSV created at: {result['saline_csv']}")
     print(f"OD Summary CSV created at : {result['od_csv']}")
